@@ -1,0 +1,8 @@
+# --- scaffold-project (managed) ---
+.idea/
+LOCKS.md
+CLAUDE.md
+handoff.md
+journal/
+data/artifacts/
+# --- end scaffold-project ---

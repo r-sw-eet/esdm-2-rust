@@ -44,9 +44,21 @@ impl Failure {
     }
 
     /// A panic is a bug in the step, so it counts like any other failure that is not transient.
+    /// Reading it never panics again: a payload without text is UNREADABLE_ERROR (R6-6).
     pub fn panicked(panic: Box<dyn Any + Send>) -> Self {
         let text = panic.downcast_ref::<&str>().map(|s| (*s).to_owned()).or_else(|| panic.downcast_ref::<String>().cloned());
-        Self::fatal(format!("panicked: {}", text.as_deref().unwrap_or("no message")))
+        discard(panic);
+        Self::fatal(text.map_or_else(|| UNREADABLE_ERROR.to_owned(), |text| format!("panicked: {text}")))
+    }
+}
+
+/// The text of a failure whose own value cannot be read.
+pub const UNREADABLE_ERROR: &str = "unreadable error";
+
+/// Drops a panic payload whose drop may panic in turn; a payload that does is leaked, not rethrown.
+pub fn discard(payload: Box<dyn Any + Send>) {
+    if let Err(again) = std::panic::catch_unwind(AssertUnwindSafe(move || drop(payload))) {
+        std::mem::forget(again);
     }
 }
 
@@ -178,6 +190,24 @@ pub async fn read_or_halt(registry: &Registry, id: &str, pace: Pace, slot: &Slot
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A panic payload whose drop panics again.
+    struct Bomb;
+
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            panic!("the payload blew up");
+        }
+    }
+
+    #[test]
+    fn a_panic_whose_payload_cannot_be_read_is_an_unreadable_error_and_reading_it_never_panics() {
+        let text = |payload: Box<dyn Any + Send>| std::panic::catch_unwind(AssertUnwindSafe(|| Failure::panicked(payload))).map(|f| (f.message, f.transient));
+        assert_eq!(text(Box::new("index out of bounds")).ok(), Some(("panicked: index out of bounds".to_owned(), false)));
+        assert_eq!(text(Box::new(String::from("no such field"))).ok(), Some(("panicked: no such field".to_owned(), false)));
+        assert_eq!(text(Box::new(42_u8)).ok(), Some((UNREADABLE_ERROR.to_owned(), false)));
+        assert_eq!(text(Box::new(Bomb)).ok(), Some((UNREADABLE_ERROR.to_owned(), false)), "reading the payload panicked");
+    }
 
     #[tokio::test]
     async fn an_earlier_step_that_passes_keeps_the_count_of_its_event() {

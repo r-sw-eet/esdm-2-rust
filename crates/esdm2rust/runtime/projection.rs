@@ -9,7 +9,7 @@ use mongodb::bson::{Bson, Document};
 use serde_json::Value;
 
 use crate::AppState;
-use crate::failure::{Failure, Pace};
+use crate::failure::{Failure, Pace, classify};
 use crate::store::Event;
 use crate::subscription::{self, Subscription};
 
@@ -67,7 +67,7 @@ where
     async fn handle(&self, event: &Event) -> Result<(), Failure> {
         // A payload that breaks its schema is a failed attempt, never a row or a command (D7).
         crate::conforms(event.ty(), &event.data()["payload"]).map_err(Failure::fatal)?;
-        (self.handle)(self.app.clone(), event.clone()).await.map_err(Into::into)
+        (self.handle)(self.app.clone(), event.clone()).await.map_err(classify)
     }
 
     async fn save(&self, position: &str) -> Result<(), Failure> {

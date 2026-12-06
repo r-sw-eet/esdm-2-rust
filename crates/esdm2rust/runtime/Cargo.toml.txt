@@ -15,6 +15,7 @@ eventsourcingdb = "4.2"
 futures = "0.3"
 hex = "0.4"
 hmac = "0.13"
+hyper = "1"
 mongodb = "3"
 opentelemetry = "0.33"
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["http-json", "metrics", "reqwest-blocking-client", "trace"] }

@@ -7,6 +7,8 @@ It is the fifth generator next to esdm-2-nimbus, esdm-2-symfony, esdm-2-python a
 and it emits apps that behave like theirs. The spec and the shared conformance suite live in
 [esdm-extensions](https://github.com/r-sw-eet/esdm-extensions).
 
+Implements blueprint 0.3 ([esdm-extensions/blueprint](https://github.com/r-sw-eet/esdm-extensions/blob/main/blueprint/BLUEPRINT.md)).
+
 ## The ESDM generator family
 
 All five generators consume the same ESDM model and emit behaviorally equivalent

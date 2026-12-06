@@ -253,6 +253,8 @@ impl Features {
                 "hex" | "hmac" | "sha2" => !self.external,
                 // The EventSourcingDB store reads the token answer itself (its client already links reqwest).
                 "reqwest" => !self.external && self.backend != Backend::EventSourcingDb,
+                // Only the EventSourcingDB store tells an HTTP protocol violation from a broken connection.
+                "hyper" => self.backend != Backend::EventSourcingDb,
                 other => other == self.backend.foreign_crate(),
             }
         };
@@ -1666,6 +1668,19 @@ mod tests {
     }
 
     #[test]
+    fn r6_5_modules_json_names_the_generator_version_and_the_blueprint_right_after_the_generator() {
+        for backend in [Backend::EventSourcingDb, Backend::Postgres] {
+            let document: serde_json::Value = serde_json::from_str(file(&generate("todo", backend), "modules.json")).expect("modules.json is JSON");
+            let keys: Vec<&str> = document.as_object().expect("an object").keys().map(String::as_str).take(4).collect();
+            assert_eq!(keys, ["format", "generator", "generatorVersion", "blueprint"], "{backend:?}");
+            assert_eq!(document["generatorVersion"].as_str(), Some(env!("CARGO_PKG_VERSION")), "{backend:?}");
+            assert_eq!(document["blueprint"].as_str(), Some(modules::BLUEPRINT), "{backend:?}");
+            let minor = |v: &str| v.rsplit_once('.').map(|(head, _)| head.to_owned());
+            assert_eq!(minor(env!("CARGO_PKG_VERSION")), minor(modules::BLUEPRINT), "change rule 7: major.minor follow the blueprint");
+        }
+    }
+
+    #[test]
     fn every_app_service_waits_for_healthy_stores() {
         for app in ["todo", "external-systems"] {
             assert_waits_for_healthy_stores(file(&generate(app, Backend::EventSourcingDb), "compose.yaml"), &format!("{app} esdb"));
@@ -1688,7 +1703,7 @@ mod tests {
     fn a_process_manager_removes_exactly_the_sent_command_and_never_rewrites_its_outbox() {
         // `$set: { outbox: [] }` after a send was safe only under one global lock, and lost appends.
         let process = file(&generate("library", Backend::EventSourcingDb), "src/process.rs").to_owned();
-        assert!(process.contains(r#"doc! { "$pull": { "outbox": { "id": id } } }"#));
+        assert!(process.contains(r#"doc! { "$pull": { "outbox": { "id": id } }, "$unset": { "failures": "" } }"#));
         assert!(process.contains(r#"update.insert("$push", doc! { "outbox": { "$each": bson_of(&stored)? } });"#));
         assert!(!process.contains(r#""$set": { "outbox": [] }"#) && !process.contains("replace_one(doc! { \"_id\": &instance.key }"));
         // A global mutex around the feed and every timer let one failing dispatch stall them all.

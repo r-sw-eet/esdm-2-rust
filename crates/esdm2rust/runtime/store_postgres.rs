@@ -250,7 +250,8 @@ pub fn classify(error: &sqlx::Error) -> Failure {
 /// Whether the server could not be reached, dropped the connection or asked for a retry.
 fn transient(error: &sqlx::Error) -> bool {
     match error {
-        sqlx::Error::Io(_) | sqlx::Error::Tls(_) | sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed | sqlx::Error::WorkerCrashed => true,
+        // A TLS failure is a setting or an attack, never an outage (R6-7).
+        sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed | sqlx::Error::WorkerCrashed => true,
         sqlx::Error::Database(error) => error.code().is_some_and(|c| transient_state(&c)),
         _ => false,
     }
@@ -730,6 +731,17 @@ mod tests {
         assert!(!transient(&sqlx::Error::RowNotFound));
         assert!(!transient(&sqlx::Error::ColumnNotFound("x".into())));
         assert!(!misconfigured(&sqlx::Error::RowNotFound));
+    }
+
+    // R6-7: a broken connection is an outage; a protocol violation or a TLS failure counts.
+    #[test]
+    fn a_transport_failure_is_an_outage_but_a_protocol_violation_or_a_tls_failure_counts() {
+        use std::io::{Error, ErrorKind};
+        for kind in [ErrorKind::ConnectionRefused, ErrorKind::ConnectionReset, ErrorKind::ConnectionAborted, ErrorKind::BrokenPipe, ErrorKind::UnexpectedEof] {
+            assert!(transient(&sqlx::Error::Io(Error::from(kind))), "{kind:?}");
+        }
+        assert!(!transient(&sqlx::Error::Protocol("unexpected message".into())));
+        assert!(!transient(&sqlx::Error::Tls("certificate not trusted".into())));
     }
 
     #[tokio::test]

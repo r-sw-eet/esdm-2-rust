@@ -140,11 +140,17 @@ async fn follow<S: Subscription>(registry: &Registry, id: &str, pace: Pace, lane
             Some((seq, position, joined)) = running.next(), if !running.is_empty() => match joined {
                 Ok(true) => window.done(seq),
                 Ok(false) => {}
-                // The step died outside the failure rule, so nothing retries it: the feed halts on its event.
+                // The step died outside the failure rule (R6-4): a panic counts as an attempt, a stray cancel
+                // retries, and the feed reopens at the cursor so the event runs again, until the third halts.
                 Err(error) => {
-                    let (event_id, ty): (String, String) = position;
-                    registry.halt(id, &Slot::event(&event_id, &ty), &format!("the step did not finish: {error}"), 1).await;
+                    let ((event_id, ty), error): ((String, String), tokio::task::JoinError) = (position, error);
+                    let failure = if error.is_panic() { Failure::panicked(error.into_panic()) } else { Failure::transient(format!("the step did not finish: {error}")) };
+                    // Newer steps of the window stop as on a halt, so the lane's order holds when the event runs again.
                     halted.fetch_min(seq, Ordering::SeqCst);
+                    if registry.failed(id, &Slot::event(&event_id, &ty), &failure).await {
+                        // Transient: the attempt is counted on the event, not again on the read.
+                        ended.get_or_insert_with(|| Failure::transient("a step did not finish, the feed reopens at the cursor"));
+                    }
                 }
             },
             // A read that panics ends the feed like a failed one: the steps in flight finish and the cursor is saved first.
@@ -185,7 +191,16 @@ async fn follow<S: Subscription>(registry: &Registry, id: &str, pace: Pace, lane
                                 if seq > halted.load(Ordering::SeqCst) {
                                     return false;
                                 }
-                                let ok = failure::handle_or_halt(&registry, &id, pace, &slot, troubled, || subscription.handle(&event)).await;
+                                let run = AssertUnwindSafe(failure::handle_or_halt(&registry, &id, pace, &slot, troubled, || subscription.handle(&event)));
+                                let ok = match run.catch_unwind().await {
+                                    Ok(ok) => ok,
+                                    // A panic that got past the rule's own guard is an attempt too; the lane holds until it is
+                                    // counted, and the feed reads the event again from the cursor (R6-4).
+                                    Err(panic) => {
+                                        registry.failed(&id, &slot, &Failure::panicked(panic)).await;
+                                        false
+                                    }
+                                };
                                 if !ok {
                                     halted.fetch_min(seq, Ordering::SeqCst);
                                 }
@@ -206,7 +221,7 @@ async fn follow<S: Subscription>(registry: &Registry, id: &str, pace: Pace, lane
             window.save(id, &**subscription).await;
             reads.after.clone_from(&window.saved);
             return match ended {
-                Some(failure) if !stopped => Stop::Lost(failure),
+                Some(failure) if !stopped || !registry.is_halted(id) => Stop::Lost(failure),
                 _ => Stop::Halted,
             };
         }
@@ -748,6 +763,26 @@ mod tests {
         let halted = &registry.halted().await.unwrap()[0];
         assert_eq!((&halted["event"]["id"], &halted["attempts"]), (&json!("2"), &json!(ATTEMPTS)));
         assert_eq!(halted["error"], "panicked: index out of bounds");
+    }
+
+    /// A panic payload whose drop panics again; the failure rule reads it as an unreadable error.
+    struct Bomb;
+
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            panic!("the payload blew up");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_panic_whose_payload_panics_again_counts_as_an_attempt_and_the_event_runs_again_until_the_third_halts() {
+        let registry = Registry::memory();
+        let fake = start(&registry, "dies", Fake::new(3, |e, _| if e == "2" { std::panic::panic_any(Bomb) } else { None }));
+        halts(&registry, "dies").await;
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 1 + ATTEMPTS, "the event ran again after its task died");
+        assert_eq!((fake.handled.lock().unwrap().clone(), fake.cursor.lock().unwrap().clone()), (vec!["1".to_owned()], Some("1".to_owned())));
+        let halted = &registry.halted().await.unwrap()[0];
+        assert_eq!((&halted["event"]["id"], &halted["attempts"], &halted["error"]), (&json!("2"), &json!(ATTEMPTS), &json!(crate::failure::UNREADABLE_ERROR)));
     }
 
     /// A feed of events `1..=3` whose key cannot be told for event 2.

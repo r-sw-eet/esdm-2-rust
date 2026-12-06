@@ -190,18 +190,29 @@ impl From<DomainError> for ApiError {
     }
 }
 
+/// How many links of a failure's cause chain are read, the failure itself included (R6-6).
+pub const MAX_CAUSES: usize = 32;
+
 /// An error and each source under it, outer first; a source its wrapper already quotes is not repeated.
+/// Reading it never panics: an error whose text cannot be read is UNREADABLE_ERROR (R6-6).
 pub fn chain(error: &(dyn std::error::Error + 'static)) -> String {
-    let mut text = error.to_string();
-    let mut source = error.source();
-    while let Some(inner) = source {
-        let line = inner.to_string();
-        if !text.contains(&line) {
-            text = format!("{text}: {line}");
+    let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut text = error.to_string();
+        let mut source = error.source();
+        for _ in 1..MAX_CAUSES {
+            let Some(inner) = source else { break };
+            let line = inner.to_string();
+            if !text.contains(&line) {
+                text = format!("{text}: {line}");
+            }
+            source = inner.source();
         }
-        source = inner.source();
-    }
-    text
+        text
+    }));
+    read.unwrap_or_else(|panic| {
+        crate::failure::discard(panic);
+        crate::failure::UNREADABLE_ERROR.to_owned()
+    })
 }
 
 impl From<mongodb::error::Error> for ApiError {
@@ -250,7 +261,64 @@ mod tests {
     use axum::response::IntoResponse;
     use serde_json::{Value, json};
 
-    use super::ApiError;
+    use super::{ApiError, MAX_CAUSES, chain};
+
+    /// An error that is its own cause, so its chain never ends.
+    #[derive(Debug)]
+    struct Looped;
+
+    impl std::fmt::Display for Looped {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("looped")
+        }
+    }
+
+    impl std::error::Error for Looped {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(self)
+        }
+    }
+
+    /// An error whose text cannot be read.
+    #[derive(Debug)]
+    struct Unprintable;
+
+    impl std::fmt::Display for Unprintable {
+        fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            panic!("no text");
+        }
+    }
+
+    impl std::error::Error for Unprintable {}
+
+    /// A named link over another error.
+    #[derive(Debug)]
+    struct Over(String, Box<dyn std::error::Error + Send + Sync>);
+
+    impl std::fmt::Display for Over {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&self.0)
+        }
+    }
+
+    impl std::error::Error for Over {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&*self.1)
+        }
+    }
+
+    #[test]
+    fn reading_a_failure_stops_after_its_cause_limit_and_an_unreadable_one_is_an_unreadable_error() {
+        let (sent, read) = std::sync::mpsc::channel();
+        std::thread::spawn(move || sent.send(chain(&Looped)).ok());
+        let text = read.recv_timeout(std::time::Duration::from_secs(5)).expect("a looping cause chain was read for ever");
+        assert_eq!(text, "looped");
+        let deep = (0..40).rev().fold(Box::new(Looped) as Box<dyn std::error::Error + Send + Sync>, |inner, n| Box::new(Over(format!("link {n:02}"), inner)));
+        let text = chain(&*deep);
+        assert!(text.ends_with(&format!("link {:02}", MAX_CAUSES - 1)), "{MAX_CAUSES} links at most: {text}");
+        let read = std::panic::catch_unwind(|| chain(&Over("store call failed".into(), Box::new(Unprintable))));
+        assert_eq!(read.ok().as_deref(), Some(crate::failure::UNREADABLE_ERROR), "reading the cause panicked");
+    }
 
     async fn body(error: ApiError) -> (u16, Value) {
         let response = error.into_response();

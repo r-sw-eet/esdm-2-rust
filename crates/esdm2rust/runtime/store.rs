@@ -64,7 +64,11 @@ pub fn classify(error: &ClientError) -> Failure {
 
 fn transient(error: &ClientError) -> bool {
     match error {
-        ClientError::IoError(_) | ClientError::ReqwestError(_) | ClientError::ConnectionStalled | ClientError::PingFailed => true,
+        ClientError::IoError(error) => transport_broke(&**error),
+        ClientError::ReqwestError(error) => !error.is_decode() && transport_broke(&**error),
+        // The last line of a body that ended early is cut off.
+        ClientError::SerdeJsonError(error) => error.is_eof(),
+        ClientError::ConnectionStalled | ClientError::PingFailed => true,
         // The boot probe knew the store by its token answer, so an answer without its header now comes from a
         // proxy or gateway in between: an outage, never a setting.
         ClientError::InvalidServerHeader => true,
@@ -72,6 +76,33 @@ fn transient(error: &ClientError) -> bool {
         ClientError::DbApiError(error) => briefly_down(error.status.as_u16()) || going_down(&error.code, &error.description),
         _ => false,
     }
+}
+
+/// R6-7, by what failed: a connection refused, reset, closed or broken (an established TLS one too), or a
+/// body cut short, is an outage; an answer that is not HTTP, a failed TLS handshake or certificate (bytes
+/// the TLS layer refuses), or a cause chain that cannot be read, count.
+fn transport_broke(error: &(dyn std::error::Error + 'static)) -> bool {
+    let walk = std::panic::AssertUnwindSafe(|| {
+        let mut cause = Some(error);
+        for _ in 0..crate::error::MAX_CAUSES {
+            let Some(current) = cause else { break };
+            let io = current.downcast_ref::<std::io::Error>();
+            if io.is_some_and(|io| io.kind() == std::io::ErrorKind::InvalidData) {
+                return false;
+            }
+            if current.downcast_ref::<hyper::Error>().is_some_and(|http| http.is_parse() || http.is_parse_status()) {
+                return false;
+            }
+            // An I/O error's source skips the error it wraps, where a TLS layer puts its own.
+            let wrapped = io.and_then(std::io::Error::get_ref).map(|inner| inner as &(dyn std::error::Error + 'static));
+            cause = wrapped.or_else(|| current.source());
+        }
+        true
+    });
+    std::panic::catch_unwind(walk).unwrap_or_else(|panic| {
+        crate::failure::discard(panic);
+        false
+    })
 }
 
 /// An answer a later try gets past: the store asks to slow down, or it or a gateway in front of it failed.
@@ -215,7 +246,7 @@ impl Store {
     /// its token answer, never by a header; the whole answer is read within STALL.
     pub async fn check(&self) -> Result<(), Failure> {
         let url = format!("{}/api/v1/verify-api-token", self.client.get_base_url().as_str().trim_end_matches('/'));
-        let unreachable = |error: reqwest::Error| Failure::transient(crate::error::chain(&error));
+        let unreachable = |error: reqwest::Error| Failure { transient: !error.is_decode() && transport_broke(&error), ..Failure::fatal(crate::error::chain(&error)) };
         let call = async {
             let answer = self.http.post(&url).bearer_auth(self.client.get_api_token()).send().await.map_err(unreachable)?;
             let status = answer.status().as_u16();
@@ -384,7 +415,7 @@ mod tests {
     use futures::StreamExt;
     use serde::{Deserialize, Serialize};
 
-    use super::{AppendError, DomainEvent, STALL, Store, briefly_down, classify, going_down, misconfigured, refuses_subject, transient, unchanged_since};
+    use super::{AppendError, DomainEvent, STALL, Store, briefly_down, classify, going_down, misconfigured, refuses_subject, transient, transport_broke, unchanged_since};
     use crate::error::ApiError;
 
     #[tokio::test]
@@ -532,6 +563,245 @@ mod tests {
             }
         });
         (local, paused)
+    }
+
+    // R6-7: classified by what failed, the transport, never by the client's error variant alone.
+    #[tokio::test]
+    async fn a_transport_failure_is_an_outage_but_a_protocol_violation_counts() {
+        use eventsourcingdb::error::ClientError;
+        use std::io::{Error, ErrorKind};
+        for kind in [ErrorKind::ConnectionRefused, ErrorKind::ConnectionReset, ErrorKind::ConnectionAborted, ErrorKind::BrokenPipe, ErrorKind::UnexpectedEof, ErrorKind::Other] {
+            assert!(transient(&ClientError::IoError(Arc::new(Error::from(kind)))), "{kind:?}");
+        }
+        assert!(!transient(&ClientError::IoError(Arc::new(Error::new(ErrorKind::InvalidData, "stream did not contain valid UTF-8")))));
+        let cut = serde_json::from_str::<serde_json::Value>(r#"{"type":"event","payl"#).unwrap_err();
+        assert!(transient(&ClientError::SerdeJsonError(Arc::new(cut))), "a line cut off by a body that ended early");
+        let garbled = serde_json::from_str::<serde_json::Value>(r#"{"type": event}"#).unwrap_err();
+        assert!(!transient(&ClientError::SerdeJsonError(Arc::new(garbled))));
+        // A server that answers something other than HTTP.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buffer = [0; 4096];
+                let _ = socket.read(&mut buffer).await;
+                let _ = socket.write_all(b"SSH-2.0-OpenSSH_9.6\r\n\r\n").await;
+            }
+        });
+        let error = eventsourcingdb::Client::new(url.parse().unwrap(), "secret").ping().await.unwrap_err();
+        assert!(!transient(&error), "a protocol violation was retried for ever: {error:?}");
+        // A TLS handshake with a server that does not speak TLS fails for good.
+        let error = eventsourcingdb::Client::new(url.replace("http://", "https://").parse().unwrap(), "secret").ping().await.unwrap_err();
+        assert!(!transient(&error), "a failed TLS handshake was retried for ever: {error:?}");
+    }
+
+    /// One link of a cause chain, over the next one.
+    #[derive(Debug)]
+    struct Link(&'static str, Option<Box<dyn std::error::Error + Send + Sync>>);
+
+    impl std::fmt::Display for Link {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl std::error::Error for Link {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            assert_ne!(self.0, "unreadable", "no cause");
+            self.1.as_deref().map(|e| e as _)
+        }
+    }
+
+    // R6-7: a peer that closes or resets an established TLS connection is a transport close; only a failed
+    // handshake or certificate counts, and so does a chain that cannot be read.
+    #[test]
+    fn a_tls_connection_closed_by_its_peer_is_an_outage_but_a_failed_handshake_or_an_unreadable_chain_counts() {
+        use std::io::{Error, ErrorKind};
+        let over = |io: Error| Link("error sending request", Some(Box::new(Link("client error (SendRequest)", Some(Box::new(io))))));
+        let closed = Error::new(ErrorKind::UnexpectedEof, "peer closed connection without sending TLS close_notify");
+        assert!(transport_broke(&over(closed)));
+        assert!(transport_broke(&over(Error::new(ErrorKind::ConnectionReset, "connection reset by peer"))));
+        assert!(!transport_broke(&over(Error::new(ErrorKind::InvalidData, "invalid peer certificate: UnknownIssuer"))));
+        assert!(!transport_broke(&over(Error::new(ErrorKind::InvalidData, "peer is incompatible: SupportedVersionsExtensionRequired"))));
+        let unreadable = Link("error sending request", Some(Box::new(Link("unreadable", Some(Box::new(Error::from(ErrorKind::ConnectionReset)))))));
+        assert_eq!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| transport_broke(&unreadable))).ok(), Some(false), "an unreadable chain is judged fatal, never retried");
+    }
+
+    /// A proxy in front of the live store that breaks its first three feed requests: the connection closes
+    /// before the answer, then breaks mid-body, then the body ends cleanly in the middle of a line.
+    async fn breaking_feeds(upstream: &str) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = format!("http://{}", listener.local_addr().unwrap());
+        let target = url::Url::parse(upstream).unwrap();
+        let target = format!("{}:{}", target.host_str().unwrap(), target.port_or_known_default().unwrap());
+        let opened = Arc::new(AtomicUsize::new(0));
+        let count = opened.clone();
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let (target, count) = (target.clone(), count.clone());
+                tokio::spawn(async move {
+                    let Ok(server) = tokio::net::TcpStream::connect(&target).await else { return };
+                    let (mut client_in, client_out) = client.into_split();
+                    let (mut server_in, mut server_out) = server.into_split();
+                    let client_out = Arc::new(tokio::sync::Mutex::new(client_out));
+                    let detached = Arc::new(AtomicBool::new(false));
+                    let back = {
+                        let (out, detached) = (client_out.clone(), detached.clone());
+                        tokio::spawn(async move {
+                            let mut buffer = vec![0; 65536];
+                            while let Ok(n) = server_in.read(&mut buffer).await {
+                                let mut out = out.lock().await;
+                                if n == 0 || detached.load(Ordering::SeqCst) || out.write_all(&buffer[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        })
+                    };
+                    let mut buffer = vec![0; 65536];
+                    loop {
+                        let Ok(n) = client_in.read(&mut buffer).await else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        let mut request = buffer[..n].to_vec();
+                        let fault = String::from_utf8_lossy(&request).contains("observe-events").then(|| count.fetch_add(1, Ordering::SeqCst)).filter(|f| *f < 3);
+                        let Some(fault) = fault else {
+                            if server_out.write_all(&request).await.is_err() {
+                                return;
+                            }
+                            continue;
+                        };
+                        detached.store(true, Ordering::SeqCst);
+                        back.abort();
+                        let mut client = client_out.lock().await;
+                        if fault == 0 {
+                            return;
+                        }
+                        while !whole(&request) {
+                            let Ok(n) = client_in.read(&mut buffer).await else { return };
+                            if n == 0 {
+                                return;
+                            }
+                            request.extend_from_slice(&buffer[..n]);
+                        }
+                        let Ok(mut fresh) = tokio::net::TcpStream::connect(&target).await else { return };
+                        let _ = fresh.write_all(&request).await;
+                        let (head, chunk) = first_chunk(&mut fresh).await;
+                        let half = &chunk[..chunk.len() / 2];
+                        let answer = if fault == 1 {
+                            [head.as_bytes(), format!("{:x}\r\n", chunk.len()).as_bytes(), half].concat()
+                        } else {
+                            let head = head.replace("Transfer-Encoding: chunked\r\n", &format!("Content-Length: {}\r\n", half.len()));
+                            [head.as_bytes(), half].concat()
+                        };
+                        let _ = client.write_all(&answer).await;
+                        let _ = client.flush().await;
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        return;
+                    }
+                });
+            }
+        });
+        (local, opened)
+    }
+
+    /// Whether a request's head and its `Content-Length` body have all arrived.
+    fn whole(request: &[u8]) -> bool {
+        let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else { return false };
+        let head = String::from_utf8_lossy(&request[..end]).to_lowercase();
+        let length = head.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
+        request.len() >= end + 4 + length
+    }
+
+    /// Reads an answer's head and its first chunk of body.
+    async fn first_chunk(server: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
+        use tokio::io::AsyncReadExt;
+        let mut seen = Vec::new();
+        let mut buffer = [0; 4096];
+        loop {
+            let n = server.read(&mut buffer).await.unwrap();
+            assert!(n > 0, "the store closed the feed");
+            seen.extend_from_slice(&buffer[..n]);
+            let Some(end) = seen.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+            let (head, body) = seen.split_at(end + 4);
+            let Some(line) = body.windows(2).position(|w| w == b"\r\n") else { continue };
+            let size = usize::from_str_radix(std::str::from_utf8(&body[..line]).unwrap().trim(), 16).unwrap();
+            if body.len() >= line + 2 + size {
+                return (String::from_utf8_lossy(head).into_owned(), body[line + 2..line + 2 + size].to_vec());
+            }
+        }
+    }
+
+    /// A subscription that only records the events of the feed it follows.
+    struct Follower {
+        store: Store,
+        seen: std::sync::Mutex<Vec<String>>,
+        cursor: std::sync::Mutex<Option<String>>,
+    }
+
+    impl crate::subscription::Subscription for Follower {
+        type Event = super::Event;
+
+        fn position(event: &super::Event) -> (String, String) {
+            (event.id().to_owned(), event.ty().to_owned())
+        }
+        async fn cursor(&self) -> Result<Option<String>, crate::failure::Failure> {
+            Ok(self.cursor.lock().unwrap().clone())
+        }
+        async fn feed(&self, after: Option<String>) -> Result<futures::stream::BoxStream<'static, Result<super::Event, crate::failure::Failure>>, crate::failure::Failure> {
+            Ok(self.store.observe(after).await?.boxed())
+        }
+        fn key(&self, event: &super::Event) -> Option<String> {
+            Some(event.subject().to_owned())
+        }
+        async fn handle(&self, event: &super::Event) -> Result<(), crate::failure::Failure> {
+            self.seen.lock().unwrap().push(event.subject().to_owned());
+            Ok(())
+        }
+        async fn save(&self, position: &str) -> Result<(), crate::failure::Failure> {
+            *self.cursor.lock().unwrap() = Some(position.to_owned());
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_feed_broken_before_its_answer_and_twice_mid_body_is_retried_and_counts_nothing() {
+        let (Some(store), Ok(url)) = (super::test_store().await, std::env::var("STORE_TEST_ESDB_URL")) else { return };
+        let token = std::env::var("STORE_TEST_ESDB_TOKEN").unwrap_or_else(|_| "secret".into());
+        let subject = format!("/probe/feed-{}", uuid::Uuid::new_v4().simple());
+        store.append(&subject, &[Probe::Hit { key: "before".into() }], vec![], "c", None).await.unwrap();
+        let head = store.head().await.unwrap();
+        let (proxy, broken) = breaking_feeds(&url).await;
+        let follower = Arc::new(Follower { store: Store::at(proxy.parse().unwrap(), token, "https://esdm.io/test"), seen: Default::default(), cursor: std::sync::Mutex::new(head.clone()) });
+        let registry = crate::registry::Registry::memory();
+        let pace = crate::failure::Pace { first: std::time::Duration::from_millis(5), max: std::time::Duration::from_millis(20) };
+        let run = tokio::spawn(crate::subscription::run(registry.clone(), "feed-faults".to_owned(), pace, Arc::default(), follower.clone()));
+        let started = std::time::Instant::now();
+        while broken.load(std::sync::atomic::Ordering::SeqCst) < 4 && started.elapsed() < std::time::Duration::from_secs(20) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(broken.load(std::sync::atomic::Ordering::SeqCst) >= 4, "the feed was not opened again after its three breaks");
+        // Before any event arrives: a counted read failure would keep the subscription retrying until one does.
+        let status = loop {
+            let statuses = registry.statuses().await.unwrap();
+            let status = statuses.into_iter().find(|s| s["id"] == "feed-faults").expect("the subscription is registered");
+            if status["state"] == "running" || started.elapsed() > std::time::Duration::from_secs(25) {
+                break status;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        let slot = crate::registry::Slot::read(head.as_deref());
+        let counted = registry.failures_of("feed-faults", &slot);
+        store.append(&subject, &[Probe::Hit { key: "after".into() }], vec![], "c", None).await.unwrap();
+        while !follower.seen.lock().unwrap().contains(&subject) && started.elapsed() < std::time::Duration::from_secs(30) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        run.abort();
+        assert_eq!((&status["state"], &status["attempts"], counted), (&serde_json::json!("running"), &serde_json::json!(0), 0), "a transport failure was counted: {status}");
+        assert!(follower.seen.lock().unwrap().contains(&subject), "the feed never came back");
     }
 
     #[tokio::test]

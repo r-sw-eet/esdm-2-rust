@@ -3,6 +3,7 @@
 
 /// M9 `causation_id`: what a reaction to the `index`th effect of an event records as its cause,
 /// `<subscription>:<event id>:<index>`; the write side finds it on a replay and writes nothing.
+#[allow(dead_code, reason = "1001 puts M9 in every app; only policies and outbound handlers name a cause")]
 pub fn causation_id(subscription: &str, event_id: &str, index: usize) -> String {
     format!("{subscription}:{event_id}:{index}")
 }

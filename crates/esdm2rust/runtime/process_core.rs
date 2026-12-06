@@ -346,6 +346,16 @@ pub fn outbox_id(process: &str, key: &str, trigger: &str, index: usize) -> Strin
     format!("{process}:{key}:{trigger}:{index}")
 }
 
+/// The step a count belongs to (`failingStep`) when an event is applied.
+pub fn event_step(event_id: &str) -> String {
+    format!("event:{event_id}")
+}
+
+/// The step a count belongs to (`failingStep`) when a timer arming fires.
+pub fn timer_step(name: &str, arming: &str) -> String {
+    format!("timer:{name}:{arming}")
+}
+
 /// M11 `on_event`: one feed event against the instance as stored (`None` before its first).
 pub fn on_event<P: Process>(process: &P, stored: Option<Instance>, key: &str, event: &Event) -> Step {
     let instance = match stored {
@@ -388,8 +398,8 @@ fn react<P: Process>(process: &P, mut instance: Instance, trigger: &Trigger, tri
         Err(error) => {
             // The count belongs to one step: a failure of another step starts again at one.
             let step = match failed_on.ty.strip_prefix("timer:") {
-                Some(name) => format!("timer:{name}:{}", failed_on.id),
-                None => format!("event:{}", failed_on.id),
+                Some(name) => timer_step(name, &failed_on.id),
+                None => event_step(&failed_on.id),
             };
             instance.failures = if instance.failing_step.as_deref() == Some(step.as_str()) { instance.failures + 1 } else { 1 };
             instance.failing_step = Some(step);

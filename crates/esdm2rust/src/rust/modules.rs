@@ -31,6 +31,9 @@ fn bare(name: &str) -> String {
     ident(name).trim_start_matches("r#").to_owned()
 }
 
+/// The family blueprint version this generator implements (esdm-extensions blueprint/BLUEPRINT.md).
+pub const BLUEPRINT: &str = "0.3.0";
+
 pub fn modules_json(model: &Model, features: &Features, app: &str, target: &str) -> String {
     let file = |p: &str| vec![p.to_owned()];
     let mut modules = Map::new();
@@ -155,6 +158,8 @@ pub fn modules_json(model: &Model, features: &Features, app: &str, target: &str)
     let document = json!({
         "format": "esdm-extensions.io/modules/v1",
         "generator": "esdm-2-rust",
+        "generatorVersion": env!("CARGO_PKG_VERSION"),
+        "blueprint": BLUEPRINT,
         "target": target,
         "language": "rust",
         "eventStore": if features.backend == Backend::Postgres { "postgresql" } else { "eventsourcingdb" },

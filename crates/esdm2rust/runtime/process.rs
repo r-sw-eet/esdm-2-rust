@@ -22,7 +22,7 @@ use crate::AppState;
 use crate::failure::{DETERMINISTIC_ATTEMPTS, Failure, Pace};
 #[allow(unused_imports, reason = "a model uses the timer kinds it declares")]
 pub use crate::process_core::{Dispatch, Outcome, Process, Trigger, after, at};
-use crate::process_core::{self as core, Halt, Instance, Outgoing, Ref, Step, Strikes};
+use crate::process_core::{self as core, Halt, Instance, Outgoing, Ref, Step};
 use crate::projection::payload;
 use crate::registry::{Refused, process_id, snake};
 use crate::store::Event;
@@ -34,6 +34,8 @@ const IN_FLIGHT: usize = subscription::IN_FLIGHT;
 const TICK: Duration = Duration::from_millis(250);
 /// Commands in flight at once across every instance, so a burst of due timers cannot flood the write side.
 const MAX_DISPATCHES: usize = 8;
+/// Guard misses in a row before a step gives up as transient; each miss means another worker moved the instance on.
+const COMMIT_RACES: usize = 16;
 
 /// The dispatch slots of this worker, one set for all its process managers.
 fn worker_dispatches() -> Arc<Semaphore> {
@@ -157,9 +159,14 @@ pub async fn run<P: Process>(app: AppState, process: P) {
 /// Where instances live and where their commands go: MongoDB and the app's own command path.
 trait Host: Send + Sync + 'static {
     fn load(&self, key: &str) -> impl Future<Output = Result<Option<Instance>, Failure>> + Send;
-    /// Writes a step: everything but the outbox, the strikes and the inbox flag, and appends
-    /// `append` to the outbox. It never writes over a halt that came first.
-    fn commit(&self, instance: &Instance, append: &[Outgoing]) -> impl Future<Output = Result<(), Failure>> + Send;
+    /// Writes a step's own fields under `guard` and appends `append` to the outbox; false when the
+    /// guard missed: another worker moved the instance on, or a halt came first.
+    fn commit(&self, instance: &Instance, append: &[Outgoing], guard: &Guard) -> impl Future<Output = Result<bool, Failure>> + Send;
+    /// A step went through: clears the step count, if it still counts `step`.
+    fn forgive(&self, key: &str, step: &str) -> impl Future<Output = Result<(), Failure>> + Send;
+    /// The failure handler's write: the step count and, from the last try, the halt. A failure on
+    /// an instance's first event creates its record.
+    fn count(&self, instance: &Instance) -> impl Future<Output = Result<(), Failure>> + Send;
     /// Removes exactly the command `id` from the outbox, with its strikes.
     fn remove(&self, key: &str, id: &str) -> impl Future<Output = Result<(), Failure>> + Send;
     /// Counts one real failure of the command `id` and returns the count.
@@ -255,31 +262,104 @@ fn bson_of<T: Serialize>(value: &T) -> Result<Bson, Failure> {
 
 use crate::rows::duplicate_key as duplicate;
 
+/// What a step was computed from, so a stale view writes nothing (R6-1).
+#[derive(Clone, Debug)]
+pub enum Guard {
+    /// An event step applies only to an instance before the event's position.
+    Event(i64),
+    /// A timer step applies only to the instance it read: same position, the timer still armed.
+    Timer { position: i64, name: String, arming: String },
+}
+
+/// The fields a step owns; the outbox, its strikes, the inbox flag, the halt and the step count
+/// belong to other lanes.
+const STEP_FIELDS: [&str; 6] = ["state", "position", "retired", "retiredAt", "timers", "nextDue"];
+
+/// 0006 section 5: one step in one guarded update. The outbox only grows here, by this step's
+/// commands, so a concurrent send's removal and another step's append both survive.
+async fn commit_step(rows: &mongodb::Collection<Document>, instance: &Instance, append: &[Outgoing], guard: &Guard) -> Result<bool, Failure> {
+    let stored = mongodb::bson::to_document(instance).map_err(|e| Failure::fatal(e.to_string()))?;
+    let set: Document = STEP_FIELDS.iter().filter_map(|field| stored.get(*field).map(|value| ((*field).to_owned(), value.clone()))).collect();
+    let mut update = doc! { "$set": set, "$setOnInsert": { "halted": Bson::Null } };
+    if append.is_empty() {
+        update.get_document_mut("$setOnInsert").map_err(|e| Failure::fatal(e.to_string()))?.insert("outbox", Bson::Array(Vec::new()));
+    } else {
+        let stored: Vec<core::StoredOutgoing> = append.iter().map(|o| core::StoredOutgoing { id: o.id.clone(), command: o.command.clone(), ty: o.command.clone(), data: o.data.clone() }).collect();
+        update.insert("$push", doc! { "outbox": { "$each": bson_of(&stored)? } });
+    }
+    let (filter, upsert) = match guard {
+        Guard::Event(position) => {
+            let before = doc! { "$or": [{ "position": { "$lt": position } }, { "position": { "$exists": false } }] };
+            let mut filter = doc! { "_id": &instance.key, "halted": live() };
+            filter.extend(before);
+            (filter, true)
+        }
+        Guard::Timer { position, name, arming } => {
+            let mut filter = doc! { "_id": &instance.key, "halted": live() };
+            // A record stored without a position reads as NO_POSITION (R6-2 f).
+            if *position == core::NO_POSITION {
+                filter.insert("$or", vec![doc! { "position": position }, doc! { "position": { "$exists": false } }]);
+            } else {
+                filter.insert("position", position);
+            }
+            filter.insert(format!("timers.{name}.armingId"), arming.as_str());
+            (filter, false)
+        }
+    };
+    match rows.update_one(filter, update).upsert(upsert).await {
+        Ok(result) => Ok(result.matched_count > 0 || result.upserted_id.is_some()),
+        // The upsert lost to a record another worker wrote first: the caller reads it and decides again.
+        Err(error) if duplicate(&error) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// R5-1: a sent command leaves the outbox and takes its strike count with it in one update, so no crash
+/// leaves the count cleared while the command is still owed; a command already gone writes nothing.
+async fn mark_sent(rows: &mongodb::Collection<Document>, key: &str, id: &str) -> Result<(), Failure> {
+    rows.update_one(doc! { "_id": key, "outbox.id": id }, doc! { "$pull": { "outbox": { "id": id } }, "$unset": { "failures": "" } }).await?;
+    Ok(())
+}
+
+/// Lowers the inbox flag only while the inbox is empty; an event parked meanwhile keeps it raised (R6-3).
+async fn settle_inbox(rows: &mongodb::Collection<Document>, entries: &mongodb::Collection<Document>, key: &str) -> Result<(), Failure> {
+    if entries.count_documents(of_instance(key)).await? > 0 {
+        return Ok(());
+    }
+    rows.update_one(doc! { "_id": key }, doc! { "$unset": { "parked": "" } }).await?;
+    if entries.count_documents(of_instance(key)).await? > 0 {
+        rows.update_one(doc! { "_id": key }, doc! { "$set": { "parked": true } }).await?;
+    }
+    Ok(())
+}
+
 impl<P: Process> Host for Mongo<P> {
     async fn load(&self, key: &str) -> Result<Option<Instance>, Failure> {
         let rows = self.app.db.collection::<Instance>(&instances(self.process.name()));
         Ok(rows.find_one(doc! { "_id": key }).await?)
     }
 
-    async fn commit(&self, instance: &Instance, append: &[Outgoing]) -> Result<(), Failure> {
-        let mut set = mongodb::bson::to_document(instance).map_err(|e| Failure::fatal(e.to_string()))?;
-        // The outbox, its head's count and the inbox flag have writes of their own.
-        for owned in ["_id", "outbox", "failures", "parked"] {
-            set.remove(owned);
-        }
-        let mut update = doc! { "$set": set.clone() };
-        // A step that went through clears its count and step (absent when none).
-        if !set.contains_key("stepFailures") {
-            update.insert("$unset", doc! { "stepFailures": "", "failingStep": "" });
-        }
-        if append.is_empty() {
-            update.insert("$setOnInsert", doc! { "outbox": [] });
+    async fn commit(&self, instance: &Instance, append: &[Outgoing], guard: &Guard) -> Result<bool, Failure> {
+        commit_step(&self.rows(), instance, append, guard).await
+    }
+
+    async fn forgive(&self, key: &str, step: &str) -> Result<(), Failure> {
+        self.rows().update_one(doc! { "_id": key, "failingStep": step }, doc! { "$unset": { "stepFailures": "", "failingStep": "" } }).await?;
+        Ok(())
+    }
+
+    async fn count(&self, instance: &Instance) -> Result<(), Failure> {
+        let stored = mongodb::bson::to_document(instance).map_err(|e| Failure::fatal(e.to_string()))?;
+        let mut set = doc! { "stepFailures": i64::try_from(instance.failures).unwrap_or(i64::MAX), "failingStep": instance.failing_step.as_deref() };
+        let mut fresh: Document = STEP_FIELDS.iter().filter_map(|field| stored.get(*field).map(|value| ((*field).to_owned(), value.clone()))).collect();
+        fresh.insert("outbox", Bson::Array(Vec::new()));
+        if instance.halted {
+            set.insert("halted", stored.get("halted").cloned().unwrap_or(Bson::Boolean(true)));
         } else {
-            let stored: Vec<core::StoredOutgoing> = append.iter().map(|o| core::StoredOutgoing { id: o.id.clone(), command: o.command.clone(), ty: o.command.clone(), data: o.data.clone() }).collect();
-            update.insert("$push", doc! { "outbox": { "$each": bson_of(&stored)? } });
+            fresh.insert("halted", Bson::Null);
         }
         // A halt by the sender came first: the step finds it on its retry and parks its event.
-        match self.rows().update_one(doc! { "_id": &instance.key, "halted": live() }, update).upsert(true).await {
+        match self.rows().update_one(doc! { "_id": &instance.key, "halted": live() }, doc! { "$set": set, "$setOnInsert": fresh }).upsert(true).await {
             Ok(_) => Ok(()),
             Err(error) if duplicate(&error) => Err(Failure::transient("the instance halted meanwhile")),
             Err(error) => Err(error.into()),
@@ -287,10 +367,7 @@ impl<P: Process> Host for Mongo<P> {
     }
 
     async fn remove(&self, key: &str, id: &str) -> Result<(), Failure> {
-        // The count belongs to the head command: only its own success clears it.
-        self.rows().update_one(doc! { "_id": key, "outbox.0.id": id }, doc! { "$unset": { "failures": "" } }).await?;
-        self.rows().update_one(doc! { "_id": key }, doc! { "$pull": { "outbox": { "id": id } } }).await?;
-        Ok(())
+        mark_sent(&self.rows(), key, id).await
     }
 
     async fn strike(&self, key: &str, id: &str) -> Result<i64, Failure> {
@@ -307,6 +384,8 @@ impl<P: Process> Host for Mongo<P> {
         // The flag goes first: a crash between the two leaves an empty inbox, never a lost event.
         self.rows().update_one(doc! { "_id": &parked.instance }, doc! { "$set": { "parked": true } }).await?;
         self.inbox().replace_one(doc! { "_id": &parked.id }, parked).upsert(true).await?;
+        // Again after the entry: a drain that settled in between must not leave it unflagged.
+        self.rows().update_one(doc! { "_id": &parked.instance }, doc! { "$set": { "parked": true } }).await?;
         Ok(())
     }
 
@@ -325,8 +404,7 @@ impl<P: Process> Host for Mongo<P> {
     }
 
     async fn settle(&self, key: &str) -> Result<(), Failure> {
-        self.rows().update_one(doc! { "_id": key }, doc! { "$unset": { "parked": "" } }).await?;
-        Ok(())
+        settle_inbox(&self.rows(), &self.app.db.collection::<Document>(&inbox(self.process.name())), key).await
     }
 
     async fn due(&self, now: i64) -> Result<Vec<String>, Failure> {
@@ -397,6 +475,17 @@ pub async fn retry_instance(db: &Database, name: &str, key: &str) -> Result<Valu
     Ok(json!({ "retried": process_id(name), "instance": key, "inbox": waiting(db, name, key).await? }))
 }
 
+/// The skip's write on a timer halt: only the arming it names, and only while the instance is still
+/// halted on it, so a skip that read the instance before a retry undoes no newer step (R6-3).
+async fn drop_arming(rows: &mongodb::Collection<Document>, instance: &Instance, arming: &str) -> mongodb::error::Result<()> {
+    let Some(timer) = instance.timers.iter().find(|t| t.arming == arming) else { return Ok(()) };
+    let next_due = instance.timers.iter().filter(|t| t.arming != arming).map(|t| t.due).min().map(core::iso);
+    let slot = format!("timers.{}", timer.name);
+    let filter = doc! { "_id": &instance.key, "halted": halted(), format!("{slot}.armingId"): arming };
+    rows.update_one(filter, doc! { "$unset": { slot: "" }, "$set": { "nextDue": next_due } }).await?;
+    Ok(())
+}
+
 /// M11 `skip_instance`: drops the command the instance halted on, or passes over the event or the
 /// timer it halted on, then lifts the halt.
 pub async fn skip_instance(db: &Database, name: &str, key: &str, id: &str) -> Result<Value, Refused> {
@@ -411,11 +500,7 @@ pub async fn skip_instance(db: &Database, name: &str, key: &str, id: &str) -> Re
         }
         (None, Some(event)) if event.id == id => {
             if event.ty.starts_with("timer:") {
-                let rest: Vec<_> = instance.timers.iter().filter(|t| t.arming != id).cloned().collect();
-                let next_due = rest.iter().map(|t| t.due).min().map(core::iso);
-                let stored = mongodb::bson::to_document(&Instance { timers: rest, ..instance.clone() }).map_err(|e| Refused::store(e.to_string()))?;
-                let timers = stored.get("timers").cloned().unwrap_or(Bson::Null);
-                rows.update_one(doc! { "_id": key }, doc! { "$set": { "timers": timers, "nextDue": next_due } }).await.map_err(store)?;
+                drop_arming(&rows, &instance, id).await.map_err(store)?;
             } else {
                 db.collection::<Document>(&inbox(name)).delete_one(doc! { "$or": [{ "_id": format!("{key}:{id}") }, { "key": key, "event": id }] }).await.map_err(store)?;
             }
@@ -463,16 +548,25 @@ impl<P: Process, H: Host> Engine<P, H> {
         }
     }
 
-    /// M11 `handle`: one feed event; the caller runs it in the instance's lane.
+    /// M11 `handle`: one feed event; the caller runs it in the instance's lane. A commit that
+    /// lost to another worker reads the instance again and decides once more.
     async fn handle(self: &Arc<Self>, event: &core::Event<'_>) -> Result<(), Failure> {
         let Some(key) = core::key(&*self.process, event.ty, event.data) else { return Ok(()) };
-        let stored = self.host.load(&key).await?;
-        match core::on_event(&*self.process, stored, &key, event) {
-            Step::Skip => Ok(()),
-            Step::Park => self.park(&Parked::of(&key, event)).await,
-            Step::Commit { instance, append } => self.commit(*instance, append).await,
-            Step::Fail { instance, error } => self.fail(*instance, error, Some(Parked::of(&key, event))).await,
+        for _ in 0..COMMIT_RACES {
+            let stored = self.host.load(&key).await?;
+            let counted = stored.as_ref().and_then(|i| i.failing_step.clone()).filter(|s| *s == core::event_step(event.id));
+            match core::on_event(&*self.process, stored, &key, event) {
+                Step::Skip => return Ok(()),
+                Step::Park => return self.park(&Parked::of(&key, event)).await,
+                Step::Commit { instance, append } => {
+                    if self.commit(*instance, append, Guard::Event(event.position), counted).await? {
+                        return Ok(());
+                    }
+                }
+                Step::Fail { instance, error } => return self.fail(*instance, error, Some(Parked::of(&key, event))).await,
+            }
         }
+        Err(Failure::transient("the instance kept changing under the step"))
     }
 
     /// M11 `park`: the event waits in the instance's inbox until a repair (1002 section 12).
@@ -481,9 +575,14 @@ impl<P: Process, H: Host> Engine<P, H> {
         self.host.park(parked).await
     }
 
-    /// M11 `commit`: one step in one instance write; due timers fire at once, new commands go out.
-    async fn commit(self: &Arc<Self>, mut instance: Instance, append: Vec<Outgoing>) -> Result<(), Failure> {
-        self.host.commit(&instance, &append).await?;
+    /// M11 `commit`: one step in one guarded instance write; due timers fire at once, new commands
+    /// go out. False when the guard missed and nothing was written. `counted` is this step when the
+    /// read showed a count of its failures, which its success clears.
+    async fn commit(self: &Arc<Self>, mut instance: Instance, append: Vec<Outgoing>, guard: Guard, counted: Option<String>) -> Result<bool, Failure> {
+        if !self.host.commit(&instance, &append, &guard).await? {
+            return Ok(false);
+        }
+        self.forgive(&instance.key, counted).await;
         self.rearm.notify_one();
         let mut queued = !append.is_empty();
         // A due time already past fires at once, not on the next tick (section 7).
@@ -494,14 +593,23 @@ impl<P: Process, H: Host> Engine<P, H> {
         if queued {
             self.send_later(&instance.key);
         }
-        Ok(())
+        Ok(true)
+    }
+
+    /// Clears the count of the step that went through, never another step's (R6-3). An obsolete
+    /// count only restarts at one on its next failure, so a failed clear is logged, not retried.
+    async fn forgive(&self, key: &str, counted: Option<String>) {
+        let Some(step) = counted else { return };
+        if let Err(error) = self.host.forgive(key, &step).await {
+            tracing::warn!(process = self.process.name(), %key, error = %error.message, "step count not cleared");
+        }
     }
 
     /// A failed reaction: the strike is stored with the instance (its first event creates the
     /// record); the third halts it, and the event it failed on heads its inbox.
     async fn fail(&self, instance: Instance, error: String, event: Option<Parked>) -> Result<(), Failure> {
         tracing::error!(critical = instance.halted, process = self.process.name(), key = %instance.key, %error, halted = instance.halted, "reaction failed");
-        self.host.commit(&instance, &[]).await?;
+        self.host.count(&instance).await?;
         if !instance.halted {
             return Err(Failure::fatal(error));
         }
@@ -519,10 +627,16 @@ impl<P: Process, H: Host> Engine<P, H> {
         due.sort_by_key(|t| t.due);
         let mut queued = false;
         for timer in due {
+            let counted = instance.failing_step.clone().filter(|s| *s == core::timer_step(&timer.name, &timer.arming));
             match core::on_timer(&*self.process, instance.clone(), &timer.arming) {
                 None | Some(Step::Skip | Step::Park) => {}
                 Some(Step::Commit { instance: next, append }) => {
-                    self.host.commit(&next, &append).await?;
+                    let guard = Guard::Timer { position: instance.position, name: timer.name.clone(), arming: timer.arming.clone() };
+                    // Another worker moved the instance on: this stale view fires nothing more.
+                    if !self.host.commit(&next, &append, &guard).await? {
+                        return Ok(queued);
+                    }
+                    self.forgive(&next.key, counted).await;
                     queued |= !append.is_empty();
                     *instance = *next;
                 }
@@ -577,20 +691,34 @@ impl<P: Process, H: Host> Engine<P, H> {
     }
 
     async fn drain(self: &Arc<Self>, key: &str) -> Result<(), Failure> {
-        for parked in self.host.parked(key).await? {
-            let Some(mut instance) = self.host.load(key).await? else { break };
-            if instance.halted {
-                return Ok(());
-            }
-            instance.parked = false;
-            match core::on_event(&*self.process, Some(instance), key, &parked.event()) {
-                Step::Skip | Step::Park => {}
-                Step::Commit { instance, append } => self.commit(*instance, append).await?,
-                Step::Fail { instance, error } => {
-                    let halted = instance.halted;
-                    self.fail(*instance, error, Some(parked.clone())).await?;
-                    if halted {
-                        return Ok(());
+        'inbox: for parked in self.host.parked(key).await? {
+            let event = parked.event();
+            let mut races = 0;
+            loop {
+                let Some(mut instance) = self.host.load(key).await? else { break 'inbox };
+                if instance.halted {
+                    return Ok(());
+                }
+                let counted = instance.failing_step.clone().filter(|s| *s == core::event_step(event.id));
+                instance.parked = false;
+                match core::on_event(&*self.process, Some(instance), key, &event) {
+                    Step::Skip | Step::Park => break,
+                    Step::Commit { instance, append } => {
+                        if self.commit(*instance, append, Guard::Event(event.position), counted).await? {
+                            break;
+                        }
+                        races += 1;
+                        if races >= COMMIT_RACES {
+                            return Err(Failure::transient("the instance kept changing under the inbox"));
+                        }
+                    }
+                    Step::Fail { instance, error } => {
+                        let halted = instance.halted;
+                        self.fail(*instance, error, Some(parked.clone())).await?;
+                        if halted {
+                            return Ok(());
+                        }
+                        break;
                     }
                 }
             }
@@ -787,6 +915,7 @@ mod tests {
     use tokio::sync::Notify;
 
     use super::*;
+    use crate::process_core::Strikes;
 
     const FAST: Pace = Pace { first: Duration::from_millis(1), max: Duration::from_millis(4) };
     const TRIES: usize = DETERMINISTIC_ATTEMPTS;
@@ -810,7 +939,7 @@ mod tests {
             "watch"
         }
         fn handles(&self, ty: &str) -> bool {
-            matches!(ty, "opened" | "renewed" | "broken" | "exploding")
+            matches!(ty, "opened" | "renewed" | "broken" | "exploding" | "bombing" | "alarmed")
         }
         fn starts(&self, ty: &str) -> bool {
             matches!(ty, "opened" | "broken")
@@ -828,7 +957,10 @@ mod tests {
                 Trigger::Event { ty: "broken", data } if data["fixed"] != json!(true) => return Err("no such property".into()),
                 Trigger::Event { ty: "broken", .. } => (vec![], vec![("notify", json!("fixed"))]),
                 Trigger::Event { ty: "exploding", .. } => panic!("index out of bounds"),
+                Trigger::Event { ty: "bombing", .. } => std::panic::panic_any(Bomb),
+                Trigger::Event { ty: "alarmed", data } => (vec![("alarm", at(&data["due"]))], vec![]),
                 Trigger::Timer("remind") => (vec![], vec![("reminded", state.clone())]),
+                Trigger::Timer("alarm") => std::panic::panic_any(Bomb),
                 _ => return Ok(None),
             };
             Ok(Some(Outcome { applies: true, state: state.clone(), cancel: vec![], arm, emit }))
@@ -838,6 +970,15 @@ mod tests {
         }
         async fn dispatch(&self, _: &AppState, _: &str, _: &str, _: Value) -> Dispatch {
             Dispatch::Rejected("the tests dispatch through their host".into())
+        }
+    }
+
+    /// A panic payload without text whose drop panics again: reading it must not panic.
+    struct Bomb;
+
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            panic!("the payload blew up");
         }
     }
 
@@ -856,6 +997,8 @@ mod tests {
         broken: Mutex<HashSet<String>>,
         /// Keys whose dispatch panics.
         panicking: Mutex<HashSet<String>>,
+        /// Keys whose dispatch panics with a payload that cannot be read.
+        bombing: Mutex<HashSet<String>>,
         /// Keys whose commands the write side answers with this error code, every time.
         answers: Mutex<HashMap<String, &'static str>>,
         tries: Mutex<HashMap<String, usize>>,
@@ -894,15 +1037,44 @@ mod tests {
         async fn load(&self, key: &str) -> Result<Option<Instance>, Failure> {
             Ok(self.rows.lock().unwrap().get(key).cloned())
         }
-        async fn commit(&self, instance: &Instance, append: &[Outgoing]) -> Result<(), Failure> {
+        async fn commit(&self, instance: &Instance, append: &[Outgoing], guard: &Guard) -> Result<bool, Failure> {
             let mut rows = self.rows.lock().unwrap();
-            let before = rows.get(&instance.key).cloned().unwrap_or_default();
-            if before.halted {
-                return Err(Failure::transient("the instance halted meanwhile"));
+            let before = rows.get(&instance.key).cloned();
+            let fits = match (&before, guard) {
+                (Some(b), _) if b.halted => false,
+                (None, Guard::Event(_)) => true,
+                (None, Guard::Timer { .. }) => false,
+                (Some(b), Guard::Event(position)) => b.position < *position,
+                (Some(b), Guard::Timer { position, arming, .. }) => b.position == *position && b.timers.iter().any(|t| t.arming == *arming),
+            };
+            if !fits {
+                return Ok(false);
             }
-            let mut next = Instance { outbox: before.outbox, strikes: before.strikes, parked: before.parked, ..instance.clone() };
+            let mut next = before.unwrap_or_else(|| Instance { key: instance.key.clone(), ..Default::default() });
+            (next.state, next.position, next.retired, next.timers) = (instance.state.clone(), instance.position, instance.retired, instance.timers.clone());
             next.outbox.extend_from_slice(append);
             rows.insert(instance.key.clone(), next);
+            Ok(true)
+        }
+        async fn forgive(&self, key: &str, step: &str) -> Result<(), Failure> {
+            if let Some(row) = self.rows.lock().unwrap().get_mut(key).filter(|row| row.failing_step.as_deref() == Some(step)) {
+                (row.failures, row.failing_step) = (0, None);
+            }
+            Ok(())
+        }
+        async fn count(&self, instance: &Instance) -> Result<(), Failure> {
+            let mut rows = self.rows.lock().unwrap();
+            let Some(row) = rows.get_mut(&instance.key) else {
+                rows.insert(instance.key.clone(), Instance { outbox: Vec::new(), strikes: None, parked: false, ..instance.clone() });
+                return Ok(());
+            };
+            if row.halted {
+                return Err(Failure::transient("the instance halted meanwhile"));
+            }
+            (row.failures, row.failing_step) = (instance.failures, instance.failing_step.clone());
+            if instance.halted {
+                (row.halted, row.halt) = (true, instance.halt.clone());
+            }
             Ok(())
         }
         async fn remove(&self, key: &str, id: &str) -> Result<(), Failure> {
@@ -991,6 +1163,10 @@ mod tests {
             }
             let panicking = self.panicking.lock().unwrap().contains(&key);
             assert!(!panicking, "no such command field");
+            let bombing = self.bombing.lock().unwrap().contains(&key);
+            if bombing {
+                std::panic::panic_any(Bomb);
+            }
             let gated = self.gated.lock().unwrap().contains(id);
             if gated {
                 self.gate.notified().await;
@@ -1167,6 +1343,21 @@ mod tests {
         assert_eq!((row.halted, row.position, row.failures, row.failing_step), (false, 7, 0, None), "a step that went through clears the count");
     }
 
+    // Forgive is guarded by the step that went through: a timer firing between the tries of a failing event keeps its count.
+    #[tokio::test]
+    async fn a_step_that_goes_through_clears_only_its_own_count_not_that_of_a_failing_event() {
+        let engine = engine(Memory::default(), FAST, Duration::from_millis(5));
+        apply(&engine, "opened", json!({ "id": "f", "due": in_ms(150), "n": null }), 1).await.unwrap();
+        for _ in 0..2 {
+            assert!(apply(&engine, "broken", json!({ "id": "f" }), 2).await.is_err());
+        }
+        assert!(until(Duration::from_secs(2), || engine.host.rows.lock().unwrap()["f"].timers.is_empty()).await, "the timer fired");
+        let row = engine.host.rows.lock().unwrap()["f"].clone();
+        assert_eq!((row.failures, row.failing_step.as_deref()), (2, Some("event:2")), "the timer cleared the event's count");
+        let _ = apply(&engine, "broken", json!({ "id": "f" }), 2).await;
+        assert!(engine.host.rows.lock().unwrap()["f"].halted, "the third failure of the event halts its instance");
+    }
+
     #[tokio::test]
     async fn after_a_repair_the_inbox_applies_in_order_before_any_newer_event() {
         let engine = engine(Memory::default(), FAST, Duration::from_millis(5));
@@ -1195,6 +1386,46 @@ mod tests {
         }
         assert!(engine.host.rows.lock().unwrap()["a"].halted);
         assert_eq!(engine.host.reported("a"), Some((None, "panicked: index out of bounds".to_owned(), TRIES as i64)));
+    }
+
+    // R6-6: a panic whose payload cannot be read still counts on the instance, never on the subscription.
+    #[tokio::test]
+    async fn a_reaction_panicking_with_an_unreadable_payload_halts_only_its_instance_as_an_unreadable_error() {
+        let engine = engine(Memory::default(), FAST, Duration::from_secs(60));
+        apply(&engine, "opened", json!({ "id": "a", "due": null, "n": null }), 1).await.unwrap();
+        for attempt in 1..=TRIES {
+            let result = AssertUnwindSafe(apply(&engine, "bombing", json!({ "id": "a" }), 2)).catch_unwind().await;
+            let Ok(result) = result else { panic!("attempt {attempt}: the panic escaped the instance to the subscription") };
+            assert_eq!(result.is_ok(), attempt == TRIES, "attempt {attempt}: {result:?}");
+        }
+        assert!(engine.host.rows.lock().unwrap()["a"].halted);
+        assert_eq!(engine.host.reported("a"), Some((None, crate::failure::UNREADABLE_ERROR.to_owned(), TRIES as i64)));
+        apply(&engine, "opened", json!({ "id": "b", "due": null, "n": 2 }), 3).await.expect("another instance still applies");
+        assert!(until(Duration::from_secs(1), || engine.host.sent().contains(&"watch:b:3:0".to_owned())).await);
+    }
+
+    #[tokio::test]
+    async fn a_timer_step_panicking_with_an_unreadable_payload_halts_only_its_instance_after_three() {
+        let engine = engine(Memory::default(), FAST, Duration::from_millis(10));
+        apply(&engine, "opened", json!({ "id": "a", "due": null, "n": null }), 1).await.unwrap();
+        let armed = AssertUnwindSafe(apply(&engine, "alarmed", json!({ "id": "a", "due": in_ms(-1_000) }), 2)).catch_unwind().await;
+        assert!(armed.is_ok(), "the timer's panic escaped the instance");
+        assert!(until(Duration::from_secs(2), || engine.host.reported("a").is_some()).await, "the instance never halted");
+        assert_eq!(engine.host.reported("a"), Some((None, crate::failure::UNREADABLE_ERROR.to_owned(), TRIES as i64)));
+        let row = engine.host.rows.lock().unwrap()["a"].clone();
+        assert!(row.halted && row.failing_step.as_deref().is_some_and(|s| s.starts_with("timer:alarm:")), "{row:?}");
+        apply(&engine, "opened", json!({ "id": "b", "due": null, "n": 2 }), 3).await.expect("another instance still applies");
+    }
+
+    #[tokio::test]
+    async fn a_dispatch_panicking_with_an_unreadable_payload_halts_its_instance_and_keeps_the_command() {
+        let host = Memory::default();
+        host.bombing.lock().unwrap().insert("a".into());
+        let engine = engine(host, FAST, Duration::from_secs(60));
+        apply(&engine, "opened", json!({ "id": "a", "due": null, "n": 1 }), 1).await.unwrap();
+        assert!(until(Duration::from_secs(2), || engine.host.reported("a").is_some()).await, "the instance never halted");
+        assert_eq!(engine.host.reported("a"), Some((Some("watch:a:1:0".to_owned()), crate::failure::UNREADABLE_ERROR.to_owned(), TRIES as i64)));
+        assert_eq!(engine.host.outbox("a"), ["watch:a:1:0"]);
     }
 
     #[tokio::test]
@@ -1516,9 +1747,154 @@ mod tests {
         let idle = host.load("idle").await.unwrap();
         let event = core::Event { id: "9", ty: "renewed", data: &json!({ "id": "idle", "n": 1 }), position: 9, time: Utc::now() };
         let Step::Commit { instance, append } = core::on_event(&Watch, idle, "idle", &event) else { panic!("a new event of a live instance applies") };
-        host.commit(&instance, &append).await.expect("the step writes to the live instance");
+        assert!(host.commit(&instance, &append, &Guard::Event(9)).await.expect("the step writes to the live instance"));
         let raw = host.rows().find_one(doc! { "_id": "idle" }).await.unwrap().unwrap();
         assert_eq!((raw.get_i64("position").unwrap(), raw.contains_key("parked")), (9, false));
+        db.drop().await.unwrap();
+    }
+
+    // A whole-record step write lost commands in the library bench: a stale step resent one the sender had removed,
+    // rewound the position, or ran over a halt. A step writes only its own fields, guarded by what it read.
+    #[tokio::test]
+    async fn a_stale_step_neither_drops_a_queued_command_nor_resends_a_flushed_one_on_the_real_store() {
+        let Ok(url) = std::env::var("STORE_TEST_MONGODB_URL") else { return };
+        let db = mongodb::Client::with_uri_str(&url).await.unwrap().database(&format!("process_test_{}", uuid::Uuid::new_v4().simple()));
+        let rows = db.collection::<Document>(&instances("watch"));
+        let load = || async { db.collection::<Instance>(&instances("watch")).find_one(doc! { "_id": "a" }).await.unwrap() };
+        let raw = || async { rows.find_one(doc! { "_id": "a" }).await.unwrap().unwrap() };
+        let ids = |raw: &Document| -> Vec<String> { raw.get_array("outbox").unwrap().iter().map(|o| o.as_document().unwrap().get_str("id").unwrap().to_owned()).collect() };
+
+        // Two workers take event 7 from the same empty view; the first one's command is sent and removed.
+        let opened = json!({ "id": "a", "due": in_ms(-60_000), "n": 1 });
+        let event = core::Event { id: "7", ty: "opened", data: &opened, position: 7, time: Utc::now() };
+        let Step::Commit { instance: first, append } = core::on_event(&Watch, None, "a", &event) else { panic!("a start event begins an instance") };
+        assert!(commit_step(&rows, &first, &append, &Guard::Event(7)).await.unwrap());
+        rows.update_one(doc! { "_id": "a" }, doc! { "$pull": { "outbox": { "id": "watch:a:7:0" } } }).await.unwrap();
+        assert!(!commit_step(&rows, &first, &append, &Guard::Event(7)).await.unwrap(), "the second copy of the step lost the race");
+        assert!(ids(&raw().await).is_empty(), "a flushed command was queued again");
+
+        // A timer step read position 7; meanwhile event 8 applies, and the sender strikes its command and parks an event.
+        let stale = load().await.unwrap();
+        let renewed = json!({ "id": "a", "n": 2 });
+        let event = core::Event { id: "8", ty: "renewed", data: &renewed, position: 8, time: Utc::now() };
+        let Step::Commit { instance: newer, append } = core::on_event(&Watch, Some(stale.clone()), "a", &event) else { panic!("event 8 applies") };
+        assert!(commit_step(&rows, &newer, &append, &Guard::Event(8)).await.unwrap());
+        rows.update_one(doc! { "_id": "a" }, doc! { "$inc": { "failures": 1_i64 }, "$set": { "parked": true } }).await.unwrap();
+        let timer = stale.timers[0].clone();
+        let Some(Step::Commit { instance: fired, append }) = core::on_timer(&Watch, stale.clone(), &timer.arming) else { panic!("the timer is due") };
+        let guard = Guard::Timer { position: 7, name: timer.name.clone(), arming: timer.arming.clone() };
+        assert!(!commit_step(&rows, &fired, &append, &guard).await.unwrap(), "the timer step was computed from position 7");
+        let now = raw().await;
+        assert_eq!((now.get_i64("position").unwrap(), ids(&now)), (8, vec!["watch:a:8:0".to_owned()]), "{now:?}");
+        assert_eq!((now.get_i64("failures").unwrap(), now.get_bool("parked").unwrap()), (1, true), "a step wrote over another lane's fields");
+
+        // A step computed before a halt never lifts it.
+        let halt = doc! { "error": "refused", "command": { "id": "watch:a:8:0", "type": "notify" }, "event": null, "attempts": 3_i64, "since": "2026-12-06T00:00:00.000Z" };
+        rows.update_one(doc! { "_id": "a" }, doc! { "$set": { "halted": halt.clone() } }).await.unwrap();
+        let event = core::Event { id: "9", ty: "renewed", data: &renewed, position: 9, time: Utc::now() };
+        let Step::Commit { instance: later, append } = core::on_event(&Watch, Some(*newer), "a", &event) else { panic!("event 9 applies to the view") };
+        assert!(!commit_step(&rows, &later, &append, &Guard::Event(9)).await.unwrap(), "a halt came first");
+        let now = raw().await;
+        assert_eq!((now.get_document("halted").unwrap(), now.get_i64("position").unwrap(), ids(&now).len()), (&halt, 8, 1));
+        db.drop().await.unwrap();
+    }
+
+    // Marking a command sent took two writes: a crash after the first cleared its strikes while it was still owed.
+    #[tokio::test]
+    async fn r5_1_a_sent_command_leaves_the_outbox_with_its_strikes_in_one_update_on_the_real_store() {
+        let Ok(url) = std::env::var("STORE_TEST_MONGODB_URL") else { return };
+        let updates = Arc::new(Mutex::new(Vec::<Document>::new()));
+        let mut options = mongodb::options::ClientOptions::parse(&url).await.unwrap();
+        let seen = updates.clone();
+        options.command_event_handler = Some(mongodb::event::EventHandler::callback(move |event| {
+            if let mongodb::event::command::CommandEvent::Started(started) = event
+                && started.command_name == "update"
+            {
+                seen.lock().unwrap().push(started.command);
+            }
+        }));
+        let db = mongodb::Client::with_options(options).unwrap().database(&format!("process_test_{}", uuid::Uuid::new_v4().simple()));
+        let rows = db.collection::<Document>(&instances("watch"));
+        let command = |id: &str| doc! { "id": id, "command": "notify", "ty": "notify", "data": { "id": "a" } };
+        let owed = doc! { "_id": "a", "state": {}, "position": 8_i64, "halted": null, "failures": 2_i64, "outbox": [command("watch:a:7:0"), command("watch:a:8:0")] };
+        let ids = |raw: &Document| -> Vec<String> { raw.get_array("outbox").unwrap().iter().map(|o| o.as_document().unwrap().get_str("id").unwrap().to_owned()).collect() };
+        rows.insert_one(owed.clone()).await.unwrap();
+        mark_sent(&rows, "a", "watch:a:7:0").await.unwrap();
+        let writes = std::mem::take(&mut *updates.lock().unwrap());
+        let now = rows.find_one(doc! { "_id": "a" }).await.unwrap().unwrap();
+        assert_eq!((ids(&now), now.contains_key("failures")), (vec!["watch:a:8:0".to_owned()], false), "{now:?}");
+
+        // The worker dies after any prefix of those writes: replay each prefix on the record as it was.
+        for crashed_after in 1..=writes.len() {
+            rows.replace_one(doc! { "_id": "a" }, owed.clone()).await.unwrap();
+            for write in &writes[..crashed_after] {
+                let mut replay = write.clone();
+                for driver_field in ["$db", "lsid", "$clusterTime", "txnNumber", "$readPreference"] {
+                    replay.remove(driver_field);
+                }
+                db.run_command(replay).await.unwrap();
+            }
+            let now = rows.find_one(doc! { "_id": "a" }).await.unwrap().unwrap();
+            let still_owed = ids(&now).contains(&"watch:a:7:0".to_owned());
+            assert!(!still_owed || now.get_i64("failures") == Ok(2), "a crash after write {crashed_after} of {} cleared the strikes of a command still owed: {now:?}", writes.len());
+        }
+        assert_eq!(writes.len(), 1, "marking a command sent is one update: {writes:?}");
+
+        // A repeated mark of a command already gone leaves the next head's strikes alone.
+        rows.update_one(doc! { "_id": "a" }, doc! { "$set": { "failures": 1_i64 } }).await.unwrap();
+        mark_sent(&rows, "a", "watch:a:7:0").await.unwrap();
+        let now = rows.find_one(doc! { "_id": "a" }).await.unwrap().unwrap();
+        assert_eq!((ids(&now), now.get_i64("failures").ok()), (vec!["watch:a:8:0".to_owned()], Some(1)), "{now:?}");
+        db.drop().await.unwrap();
+    }
+
+    // A timer step leaves the position where it was, so only the arming tells a second firing of it apart.
+    #[tokio::test]
+    async fn r6_2_two_workers_firing_the_same_due_timer_at_the_same_position_queue_its_commands_once_on_the_real_store() {
+        let Ok(url) = std::env::var("STORE_TEST_MONGODB_URL") else { return };
+        let db = mongodb::Client::with_uri_str(&url).await.unwrap().database(&format!("process_test_{}", uuid::Uuid::new_v4().simple()));
+        let rows = db.collection::<Document>(&instances("watch"));
+        let opened = json!({ "id": "a", "due": in_ms(-60_000) });
+        let event = core::Event { id: "7", ty: "opened", data: &opened, position: 7, time: Utc::now() };
+        let Step::Commit { instance, append } = core::on_event(&Watch, None, "a", &event) else { panic!("a start event begins an instance") };
+        assert!(commit_step(&rows, &instance, &append, &Guard::Event(7)).await.unwrap());
+        rows.update_one(doc! { "_id": "a" }, doc! { "$pull": { "outbox": { "command": "notify" } } }).await.unwrap();
+
+        let view = db.collection::<Instance>(&instances("watch")).find_one(doc! { "_id": "a" }).await.unwrap().unwrap();
+        let timer = view.timers[0].clone();
+        let fire = || async {
+            let Some(Step::Commit { instance: fired, append }) = core::on_timer(&Watch, view.clone(), &timer.arming) else { panic!("the timer is due") };
+            let guard = Guard::Timer { position: view.position, name: timer.name.clone(), arming: timer.arming.clone() };
+            commit_step(&rows, &fired, &append, &guard).await.unwrap()
+        };
+        let (first, second) = tokio::join!(fire(), fire());
+        assert_eq!([first, second].iter().filter(|went| **went).count(), 1, "exactly one firing goes through");
+        let now = rows.find_one(doc! { "_id": "a" }).await.unwrap().unwrap();
+        let queued: Vec<&str> = now.get_array("outbox").unwrap().iter().map(|o| o.as_document().unwrap().get_str("command").unwrap()).collect();
+        assert_eq!((queued, now.get_i64("position").unwrap()), (vec!["reminded"], 7), "{now:?}");
+        db.drop().await.unwrap();
+    }
+
+    // A record without a stored position reads as NO_POSITION; a guard on -1 alone stranded its timers for ever.
+    #[tokio::test]
+    async fn r6_2_f_a_due_timer_on_a_record_without_a_stored_position_fires_once_on_the_real_store() {
+        let Ok(url) = std::env::var("STORE_TEST_MONGODB_URL") else { return };
+        let db = mongodb::Client::with_uri_str(&url).await.unwrap().database(&format!("process_test_{}", uuid::Uuid::new_v4().simple()));
+        let rows = db.collection::<Document>(&instances("watch"));
+        let past = core::iso(Utc::now().timestamp_millis() - 60_000);
+        rows.insert_one(doc! { "_id": "a", "state": { "id": "a" }, "timers": { "remind": { "armingId": "a1", "due": &past } }, "nextDue": &past, "outbox": [], "halted": null }).await.unwrap();
+        let view = db.collection::<Instance>(&instances("watch")).find_one(doc! { "_id": "a" }).await.unwrap().unwrap();
+        assert_eq!(view.position, core::NO_POSITION);
+        let fire = || async {
+            let Some(Step::Commit { instance: fired, append }) = core::on_timer(&Watch, view.clone(), "a1") else { panic!("the timer is due") };
+            let guard = Guard::Timer { position: view.position, name: "remind".into(), arming: "a1".into() };
+            commit_step(&rows, &fired, &append, &guard).await.unwrap()
+        };
+        assert!(fire().await, "the timer of a record without a position never fires");
+        assert!(!fire().await, "the same arming fired twice");
+        let now = rows.find_one(doc! { "_id": "a" }).await.unwrap().unwrap();
+        let queued: Vec<&str> = now.get_array("outbox").unwrap().iter().map(|o| o.as_document().unwrap().get_str("command").unwrap()).collect();
+        assert_eq!(queued, ["reminded"], "{now:?}");
         db.drop().await.unwrap();
     }
 
@@ -1542,6 +1918,55 @@ mod tests {
         let raw = rows.find_one(doc! { "_id": "l1" }).await.unwrap().unwrap();
         assert_eq!(raw.get_document("timers").unwrap(), &doc! { "overdue": { "armingId": "a2", "due": later } });
         assert_eq!((raw.get_str("nextDue").unwrap(), raw.get("halted"), raw.contains_key("stepFailures"), raw.contains_key("failingStep")), (later, Some(&Bson::Null), false, false));
+        db.drop().await.unwrap();
+    }
+
+    // A skip that read the instance before a retry and a new step writes only the arming it names, and only while still halted.
+    #[tokio::test]
+    async fn a_stale_skip_of_a_timer_does_not_undo_a_concurrent_step_on_the_real_store() {
+        let Ok(url) = std::env::var("STORE_TEST_MONGODB_URL") else { return };
+        let db = mongodb::Client::with_uri_str(&url).await.unwrap().database(&format!("process_test_{}", uuid::Uuid::new_v4().simple()));
+        let rows = db.collection::<Document>(&instances("loan-watch"));
+        let (past, later) = (core::iso(Utc::now().timestamp_millis() - 60_000), "2031-01-01T00:00:00.000Z");
+        rows.insert_one(doc! {
+            "_id": "l1", "state": { "id": "l1" }, "position": 3_i64, "retired": false, "retiredAt": null, "outbox": [],
+            "timers": { "remind": { "armingId": "a1", "due": &past }, "overdue": { "armingId": "a2", "due": later } }, "nextDue": &past,
+            "halted": { "error": "no reminder", "command": null, "event": { "id": "a1", "type": "timer:remind" }, "attempts": 3_i64, "since": &past },
+        })
+        .await
+        .unwrap();
+        let stale = db.collection::<Instance>(&instances("loan-watch")).find_one(doc! { "_id": "l1" }).await.unwrap().unwrap();
+        // Meanwhile a retry lifts the halt and event 4 re-arms `remind`.
+        let rearmed = doc! { "halted": null, "position": 4_i64, "timers.remind": { "armingId": "a3", "due": later } };
+        rows.update_one(doc! { "_id": "l1" }, doc! { "$set": rearmed }).await.unwrap();
+        drop_arming(&rows, &stale, "a1").await.unwrap();
+        let raw = rows.find_one(doc! { "_id": "l1" }).await.unwrap().unwrap();
+        assert_eq!(raw.get_document("timers").unwrap().get_document("remind").unwrap().get_str("armingId").unwrap(), "a3", "{raw:?}");
+
+        // On a still halted instance the skip drops exactly that arming.
+        let halt = doc! { "error": "no reminder", "command": null, "event": { "id": "a3", "type": "timer:remind" }, "attempts": 3_i64, "since": &past };
+        rows.update_one(doc! { "_id": "l1" }, doc! { "$set": { "halted": halt } }).await.unwrap();
+        let halted = db.collection::<Instance>(&instances("loan-watch")).find_one(doc! { "_id": "l1" }).await.unwrap().unwrap();
+        drop_arming(&rows, &halted, "a3").await.unwrap();
+        let raw = rows.find_one(doc! { "_id": "l1" }).await.unwrap().unwrap();
+        assert_eq!((raw.get_document("timers").unwrap(), raw.get_str("nextDue").unwrap()), (&doc! { "overdue": { "armingId": "a2", "due": later } }, later));
+        db.drop().await.unwrap();
+    }
+
+    // A drain that read an empty inbox must not lower the flag over an event another worker parked since.
+    #[tokio::test]
+    async fn the_inbox_flag_stays_raised_while_an_event_waits_on_the_real_store() {
+        let Ok(url) = std::env::var("STORE_TEST_MONGODB_URL") else { return };
+        let db = mongodb::Client::with_uri_str(&url).await.unwrap().database(&format!("process_test_{}", uuid::Uuid::new_v4().simple()));
+        let (rows, entries) = (db.collection::<Document>(&instances("watch")), db.collection::<Document>(&inbox("watch")));
+        rows.insert_one(doc! { "_id": "a", "state": {}, "position": 3_i64, "parked": true, "outbox": [] }).await.unwrap();
+        let parked = Parked::of("a", &core::Event { id: "9", ty: "renewed", data: &json!({ "id": "a" }), position: 9, time: Utc::now() });
+        db.collection::<Parked>(&inbox("watch")).insert_one(&parked).await.unwrap();
+        settle_inbox(&rows, &entries, "a").await.unwrap();
+        assert_eq!(rows.find_one(doc! { "_id": "a" }).await.unwrap().unwrap().get_bool("parked").ok(), Some(true), "event 9 was left unflagged");
+        entries.delete_many(doc! {}).await.unwrap();
+        settle_inbox(&rows, &entries, "a").await.unwrap();
+        assert!(!rows.find_one(doc! { "_id": "a" }).await.unwrap().unwrap().contains_key("parked"), "an empty inbox lowers the flag");
         db.drop().await.unwrap();
     }
 }

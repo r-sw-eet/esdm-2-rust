@@ -3,7 +3,7 @@
 LOCKS.md
 CLAUDE.md
 handoff.md
-journal/
+/journal
 data/artifacts/
 # --- end scaffold-project ---
 
@@ -16,3 +16,7 @@ examples/*/generated/
 # pinned esdm CLI, fetched by scripts/fetch-esdm.sh
 tools/esdm
 tools/esdm.exe
+
+# Private working notes, never published
+/research
+/HANDOFF.md

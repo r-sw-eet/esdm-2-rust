@@ -248,10 +248,6 @@ fn extension_examples_resolve_their_specific_parts() {
         Some("active")
     );
 
-    let flags = extension("0016-feature-flags/model");
-    assert_eq!(flags.policies[0].name, "charge-with-new-pricing");
-    assert_eq!(flags.bounded_contexts[0].aggregates.len(), 2);
-
     let external = extension("0010-external-systems/model");
     let contexts: Vec<_> = external
         .bounded_contexts

@@ -1,0 +1,26 @@
+# Proposal 0001. A copy on loan cannot be checked out again, and only a copy on the shelf can be
+# withdrawn. A returned copy goes back on the shelf, or to the hold shelf when a reader reserved it.
+apiVersion: schema.esdm.io/state-machine/v1
+kind: state-machine
+name: copy-lifecycle
+scope:
+  domain: library
+  boundedContext: circulation
+  aggregate: copy
+initial: available
+states:
+  - { name: available }
+  - { name: on-loan }
+  - { name: on-hold }
+  - { name: withdrawn, final: true }
+transitions:
+  - { on: copy-added, to: available }
+  - { on: copy-checked-out, to: on-loan }
+  - { on: copy-shelved, to: available }
+  - { on: copy-held, to: on-hold }
+  - { on: copy-withdrawn, to: withdrawn }
+admits:
+  - { command: check-out-copy, from: [available, on-hold] }
+  - { command: shelve-copy, from: [on-loan] }
+  - { command: hold-copy, from: [on-loan] }
+  - { command: withdraw-copy, from: [available] }

@@ -1,0 +1,26 @@
+[package]
+name = "esdm-conformance"
+description = "Native C4 cross-generator conformance runner for the Rust target"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "esdm-conformance"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+clap.workspace = true
+hex = "0.4"
+hmac = "0.13"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.11"
+# Plain http to localhost only, so no TLS stack.
+ureq = { version = "3.5.2", default-features = false }
+yaml-rust2 = "0.13.2"

@@ -1,0 +1,158 @@
+apiVersion: schema.esdm.io/core/v1
+kind: domain
+name: accounts
+description: >-
+  A user signs up with an e-mail address. No two current users may share one address. Removing a
+  user frees the address again. The rule runs today in a product as a unique key in a side
+  database, next to the event store.
+---
+apiVersion: schema.esdm.io/core/v1
+kind: bounded-context
+name: identity
+scope:
+  domain: accounts
+---
+apiVersion: schema.esdm.io/core/v1
+kind: aggregate
+name: user
+scope:
+  domain: accounts
+  boundedContext: identity
+identifiedBy:
+  source: state
+  field: id
+state:
+  type: object
+  properties:
+    id: { type: string }
+    email: { type: string }
+  required: [id, email]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: registered
+scope:
+  domain: accounts
+  boundedContext: identity
+  aggregate: user
+data:
+  type: object
+  properties:
+    id: { type: string }
+    email: { type: string }
+    name: { type: string }
+    status: { type: string, default: active }
+  required: [id, email, name, status]
+---
+# The event that frees the address carries it, so the boundary below can find it by address.
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: removed
+scope:
+  domain: accounts
+  boundedContext: identity
+  aggregate: user
+data:
+  type: object
+  properties:
+    id: { type: string }
+    email: { type: string }
+    status: { type: string, default: removed }
+  required: [id, email, status]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: register-user
+scope:
+  domain: accounts
+  boundedContext: identity
+  aggregate: user
+data:
+  type: object
+  properties:
+    email: { type: string }
+    name: { type: string }
+  required: [email, name]
+publishes: [registered]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: remove-user
+scope:
+  domain: accounts
+  boundedContext: identity
+  aggregate: user
+data:
+  type: object
+  properties:
+    id: { type: string }
+  required: [id]
+publishes: [removed]
+---
+# Proposal 0007: the boundary checks every command that writes an event it consults. The rules are
+# FEEL (proposal 0002), declared for the whole document by the `lang` annotation.
+apiVersion: schema.esdm.io/core/v1
+kind: dynamic-consistency-boundary
+name: one-user-per-email
+description: >-
+  At most one current user holds an e-mail address. A sign-up with an address that a current user
+  holds is refused. Removing that user frees the address.
+metadata:
+  annotations:
+    esdm-extensions.io/lang: feel
+scope:
+  domain: accounts
+  boundedContext: identity
+identifiedBy:
+  - name: email
+    source: command-payload
+    field: email
+consults:
+  - boundedContext: identity
+    aggregate: user
+    event: registered
+    criteria: event.email = email
+  - boundedContext: identity
+    aggregate: user
+    event: removed
+    criteria: event.email = email
+invariants:
+  - name: at-most-one-user
+    rule: count(events[type = "registered"]) - count(events[type = "removed"]) <= 1
+---
+apiVersion: schema.esdm.io/core/v1
+kind: read-model
+name: users
+scope:
+  domain: accounts
+  boundedContext: identity
+paradigm: tabular
+schema:
+  type: object
+  properties:
+    id: { type: string }
+    email: { type: string }
+    name: { type: string }
+    status: { type: string }
+  required: [id, email, name, status]
+projections:
+  - boundedContext: identity
+    aggregate: user
+    event: registered
+    rule: Insert a row with id, email, name and status.
+  - boundedContext: identity
+    aggregate: user
+    event: removed
+    rule: Set status to the event's status.
+---
+apiVersion: schema.esdm.io/core/v1
+kind: query
+name: list-users
+scope:
+  domain: accounts
+  boundedContext: identity
+readModel: users
+result:
+  type: array
+  items:
+    type: object

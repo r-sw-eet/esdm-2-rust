@@ -6,3 +6,13 @@ handoff.md
 journal/
 data/artifacts/
 # --- end scaffold-project ---
+
+# cargo build output, at any depth
+target/
+
+# generator output, regenerate it
+examples/*/generated/
+
+# pinned esdm CLI, fetched by scripts/fetch-esdm.sh
+tools/esdm
+tools/esdm.exe

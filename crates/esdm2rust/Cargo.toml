@@ -1,0 +1,23 @@
+[package]
+name = "esdm2rust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "esdmgen"
+path = "src/main.rs"
+
+[dependencies]
+esdm-model.workspace = true
+esdm-feel.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+# The runtime's text rules are tested in place, so the tests need what the emitted app links.
+unicode-general-category = "1"
+unicode-normalization = "0.1"
+# Reads the emitted compose.yaml as the engine will.
+yaml-rust2 = { version = "0.13", default-features = false }

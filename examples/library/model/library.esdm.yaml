@@ -1,0 +1,77 @@
+# The domain, its bounded contexts and the systems outside it. Grown from the public-library
+# example of esdm-2-symfony (mapped from BPMN through proposal 0003) into one model that uses
+# proposals 0001 to 0010 together.
+apiVersion: schema.esdm.io/core/v1
+kind: domain
+name: library
+description: >-
+  A city library with three branches (Bibliothek). Librarians catalog new titles and add copies
+  to the branches; readers sign up with one card per e-mail address, borrow copies, renew them at
+  most twice, and reserve a copy that someone else has on loan. A loan sends a reminder before it
+  is due, turns overdue on the due date and then charges a fee; a reader with an unpaid fee is
+  blocked until the payment provider reports the payment. The online catalog searches titles,
+  authors, subjects and genres, counts the hits per genre and branch, and sorts copies by the
+  distance to their branch.
+---
+apiVersion: schema.esdm.io/core/v1
+kind: bounded-context
+name: cataloging
+description: Titles the library holds, as the catalog describes them (Katalogisierung).
+scope:
+  domain: library
+---
+apiVersion: schema.esdm.io/core/v1
+kind: bounded-context
+name: holdings
+description: The physical copies held by the library branches (Bestandsverwaltung).
+scope:
+  domain: library
+---
+apiVersion: schema.esdm.io/core/v1
+kind: bounded-context
+name: circulation
+description: >-
+  Copies on the shelves of the branches and the loans that take them out (Ausleihe): check-out,
+  renewal, reservation, return, reminders and overdue loans, and the online catalog.
+scope:
+  domain: library
+---
+apiVersion: schema.esdm.io/core/v1
+kind: bounded-context
+name: members
+description: Readers and their library cards (Leserverwaltung).
+scope:
+  domain: library
+---
+apiVersion: schema.esdm.io/core/v1
+kind: bounded-context
+name: fines
+description: Fees the library charges for overdue loans (Gebühren).
+scope:
+  domain: library
+---
+# Proposal 0010: the catalog of systems stays core. Their wiring lives in
+# ../external-systems/outbound/ and ../external-systems/inbound/.
+apiVersion: schema.esdm.io/core/v1
+kind: external-system
+name: mailer
+description: Transactional mail provider. The library sends its loan reminders through it.
+scope:
+  domain: library
+direction: outbound
+category: mail
+capabilities:
+  - send-reminder
+---
+apiVersion: schema.esdm.io/core/v1
+kind: external-system
+name: payments
+description: >-
+  Payment provider behind the library's pay page. A reader pays a fee there; the provider then
+  calls back with the fee's reference.
+scope:
+  domain: library
+direction: inbound
+category: payment
+capabilities:
+  - receive-fee-paid

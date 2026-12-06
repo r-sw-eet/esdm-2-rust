@@ -1,0 +1,5 @@
+target: rust-eventsourcingdb
+model: model
+out: generated
+options:
+  appName: users

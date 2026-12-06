@@ -1,0 +1,13 @@
+apiVersion: schema.esdm.io/state-machine/v1
+kind: state-machine
+name: title-lifecycle
+scope:
+  domain: library
+  boundedContext: cataloging
+  aggregate: title
+initial: cataloged
+states:
+  - { name: cataloged, final: true }
+transitions:
+  - { on: title-cataloged, to: cataloged }
+admits: []

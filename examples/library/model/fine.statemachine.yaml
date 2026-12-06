@@ -1,0 +1,20 @@
+# Proposals 0001 and 0002. Only an outstanding fee with an amount can be paid.
+apiVersion: schema.esdm.io/state-machine/v1
+kind: state-machine
+name: fine-lifecycle
+scope:
+  domain: library
+  boundedContext: fines
+  aggregate: fine
+initial: outstanding
+states:
+  - { name: outstanding }
+  - { name: paid, final: true }
+  - { name: waived, final: true }
+transitions:
+  - { on: fine-charged, to: outstanding }
+  - { on: fine-paid, to: paid }
+  - { on: fine-waived, to: waived }
+admits:
+  - { command: pay-fine, from: [outstanding], when: amount > 0 }
+  - { command: waive-fine, from: [outstanding] }

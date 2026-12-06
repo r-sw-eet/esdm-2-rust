@@ -1,16 +1,138 @@
 # esdm-2-rust
 
-Rust codegen of the ESDM family: an ESDM model in, a runnable axum + EventSourcingDB + MongoDB app out
+Rust codegen of the ESDM family: an ESDM model in, a runnable axum app out, with its events in
+EventSourcingDB or PostgreSQL and its read models in MongoDB.
 
-## Status
+It is the fifth generator next to esdm-2-nimbus, esdm-2-symfony, esdm-2-python and esdm-2-opencqrs,
+and it emits apps that behave like theirs. The spec and the shared conformance suite live in
+[esdm-extensions](../esdm-extensions).
 
-Early — work in progress.
+## Targets
+
+| Target                 | Slug (output dir)          | Event store                                                       |
+|------------------------|----------------------------|-------------------------------------------------------------------|
+| `rust-eventsourcingdb` | `generated/rust/`          | EventSourcingDB, through the official `eventsourcingdb` crate     |
+| `rust-postgres`        | `generated/rust-postgres/` | PostgreSQL 16, one `eventstore` table, through `sqlx` (no macros) |
+
+Both targets share one emitter. Only the event store module, its feed and the consistency
+boundary check differ (`runtime/store*.rs`, `runtime/dcb*.rs`, the compose file and `main.rs`'s
+store setup), and an app links only its own store's crate.
+
+The Postgres store keeps `id` (bigint identity) as the global order and `playhead` as the
+per-subject version, guarded by `UNIQUE (subject, playhead)`. Every append runs in one transaction
+under one advisory lock: preconditions, then the rows, then `pg_notify`. So ids commit in order,
+a feed that reads `id > cursor` never skips a late commit, and `/_dev/events` reports the real
+playhead. A 0007 boundary check travels with the append and is judged inside that transaction.
+Feeds wake on the notification, with a one-second poll as the fallback.
+
+## What the generated app is
+
+| Part        | Choice                                                                 |
+|-------------|------------------------------------------------------------------------|
+| HTTP        | axum 0.8 on tokio                                                      |
+| Event store | EventSourcingDB or PostgreSQL, see Targets                             |
+| Read models | MongoDB 7, one `rm_<name>` collection per read model                   |
+| CQRS        | no framework: deciders and folds are plain functions over a thin store |
+
+The app is cut into the modules of the family's runtime map (esdm-extensions proposal 1001) and
+follows its runtime contract (1002); `modules.json` beside the compose file lists every module with
+its files and functions, and `conformance/modules.py` checks it.
+
+Each aggregate becomes one module with its events, a folded state (`evolve`, `fold`, `admit`), one
+`decide_<command>` and `run_<command>` per command, the HTTP handlers and the model's
+given/when/then scenarios as unit tests (no database needed). Projectors, policies and outbound
+handlers follow the event feed with a cursor in MongoDB (`subscriptions`), so a restart resumes
+where it stopped; a row carries the position of the event that wrote it, so a replay never writes
+an older row over a newer one. Both handle events side by side in lanes: a projector one lane per row, a policy one
+lane per subject its command acts on, so events from several subjects that act on one target keep
+log order (a create that mints its id acts on a fresh subject each time, so its lane is the event's
+own subject).
+
+A reaction has its effect once, also when a crash makes it run again. A policy's command names its
+cause (policy, source event, command index) and a process manager's command its outbox id; the
+cause is stored with the events it writes, a mutate whose cause is already among its subject's
+events answers success and writes nothing, and a create mints its id from the cause, so the replay
+finds its own aggregate. An outbound call stays at least once (0010) and carries the cause as its
+`Idempotency-Key`. A policy's or process manager's command that the domain refuses
+(`ILLEGAL_TRANSITION`, `GUARD_VIOLATION`, `INVARIANT_VIOLATION`) is sent once and logged with its id;
+a command that is wrong in itself (input, id, schema) counts like any failure, and a lost race retries.
+
+One image runs in two roles (`APP_ROLE`): `api` serves HTTP, `worker` runs every subscription and
+process manager, `all` does both. The compose file builds it once and tags it
+`${COMPOSE_PROJECT_NAME:-<app>}-app` for both services. Before either starts it probes every store; a setting no retry
+gets past (a token, credentials, a database or table, a host that does not resolve) exits `78`.
+A failure that a later try can get past (an outage, a store going down, a lost race) is retried for
+ever and shows as `retrying`, after 5 minutes as `DEGRADED`; any other failure counts (a stored payload that does not fit its type's schema too), and the third
+one at the same event halts that subscription or process instance. Counts and halts are stored, so
+a restart keeps them; `/health` on the api reads them from the store. The repair CLI in the image:
+
+```sh
+docker compose exec worker ops status                 # JSON; exit 1 when something is halted
+docker compose exec worker ops retry <subscription>
+docker compose exec worker ops skip <subscription> <eventId>
+docker compose exec worker ops retry-instance <pm> <instance>
+docker compose exec worker ops skip-instance <pm> <instance> <commandId>
+```
+
+The worker picks a lifted halt up within seconds; `ops status --alive` is its healthcheck.
+
+## Supported ESDM extensions
+
+| Proposal                          | What the app does                                                                                                                           |
+|-----------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------|
+| 0001 state machine                | commands are refused outside their admitted states (409 `ILLEGAL_TRANSITION`)                                                               |
+| 0002 FEEL rules                   | guards compile to Rust (409 `GUARD_VIOLATION`); one runtime file, `feel_runtime.rs`                                                         |
+| 0004 domain console               | `/_dev/catalog`, `/_dev/bpmn`, `/_dev/events` and permissive CORS                                                                           |
+| 0005 reaction payloads            | a policy's FEEL mapping builds the emitted command                                                                                          |
+| 0006 process managers             | a durable feed plus timers, one Mongo document per instance (`pm_<name>`)                                                                   |
+| 0007 dynamic consistency boundary | ESDB: an EventQL precondition bounded by the read position, retried up to 3 times; Postgres: checked inside the append's locked transaction |
+| 0008 query parameters             | Mongo filters, `{items, total}`, page, pageSize and sort with a German sort copy                                                            |
+| 0009 search index                 | word fields on the row, scoring, facet counts and distance in the app                                                                       |
+| 0010 external systems             | outbound calls and HMAC-checked inbound routes from the `external-systems/` wiring                                                          |
+
+A feature adds only its own runtime module and crates, so a plain model stays small.
 
 ## Getting started
 
 ```sh
-# install / build / run — fill in
+cargo build                                        # builds the generator (bin: esdmgen)
+scripts/fetch-esdm.sh                              # the esdm linter, pinned, into tools/esdm
+./target/debug/esdmgen generate examples/todo      # writes examples/todo/generated/rust/
+./target/debug/esdmgen generate examples/todo -t rust-postgres   # writes .../generated/rust-postgres/
+cd examples/todo/generated/rust
+cargo test                                         # the model's scenarios
+docker compose up --build                          # api on :8080, worker beside it
 ```
+
+`esdmgen targets --json` lists both targets. An app's `cargo test` also runs live store tests
+(concurrent appends, boundary checks, feed order, replayed reactions) when `STORE_TEST_DATABASE_URL`
+names a PostgreSQL database or `STORE_TEST_ESDB_URL` an EventSourcingDB (its token in
+`STORE_TEST_ESDB_TOKEN`); without it they pass empty.
+
+Every service in the generated `compose.yaml` restarts unless stopped, and every store keeps its
+data in a named volume, so `docker compose down` keeps the events and `down -v` drops them. The
+EventSourcingDB token in the file is a local development value, not a secret: set your own
+`ESDB_API_TOKEN` and `--api-token` for anything else.
+
+## Conformance
+
+```sh
+scripts/conformance.sh --app-dir examples/<app>/generated/rust <app>
+scripts/conformance.sh --target rust-postgres --force --app-dir examples/<app>/generated/rust-postgres <app>
+```
+
+`--force` is needed until the scenarios list `rust-postgres` in their `targets:`.
+
+The runner boots the app with Docker Compose, replays the scenario from
+`esdm-extensions/conformance/scenarios/` and compares the answers with the golden files. Ports are
+1815x. Passing on both `rust` and `rust-postgres`: library, todo, orders, manufacturing, directory,
+search, users, trials and external-systems, all with 0 registered divergences.
+
+`scripts/conformance-full.sh [app ...]` (default todo, directory, search, library) is the one entry
+point for both conformance levels: C4 (`scripts/conformance.sh` on an app the bench generates from the canonical model, ports 1815x) per app, then level 2, the load
+conformance of the sibling `../esdm-bench` (`esdm-bench conform --target <t>`, ports 18170/18179) on
+both targets: concurrent writers, search narrowing, read-model indexes, odd inputs. Every target
+must pass both. Exit code 0 on a pass, 1 on a failed check. `L2_ONLY=1` skips C4.
 
 ## License
 

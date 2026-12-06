@@ -1,0 +1,21 @@
+# Aggregate state machine (proposal 0001). It makes the process manager's move to the free plan
+# safe to repeat: move-to-free-plan is not admitted from free.
+apiVersion: schema.esdm.io/state-machine/v1
+kind: state-machine
+name: account-lifecycle
+scope:
+  domain: trials
+  boundedContext: billing
+  aggregate: account
+initial: trial
+states:
+  - { name: trial }
+  - { name: subscribed }
+  - { name: free }
+transitions:
+  - { on: trial-started, to: trial }
+  - { on: subscribed, to: subscribed }
+  - { on: moved-to-free-plan, to: free }
+admits:
+  - { command: subscribe, from: [trial, free] }
+  - { command: move-to-free-plan, from: [trial, subscribed] }

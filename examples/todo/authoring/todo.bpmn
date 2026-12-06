@@ -1,0 +1,105 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Todo, authored as BPMN (proposal 0003). One pool, one aggregate: a task is added,
+  then renamed / completed / deleted for as long as it is open. The two loop-back
+  flows are the point - a rename or a completion change returns the task to `open`,
+  which is exactly what the state machine says.
+
+  `bpmn-2-esdm examples/todo` maps this to ESDM. The checked-in model/ is hand-written
+  and carries two things BPMN cannot express (the deleted-tasks archive read model and
+  the title on task-deleted), so mapping REPLACES it rather than reproducing it.
+-->
+<bpmn:definitions
+    xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+    xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI"
+    xmlns:dc="http://www.omg.org/spec/DD/20100524/DC"
+    xmlns:di="http://www.omg.org/spec/DD/20100524/DI"
+    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+    xmlns:esdm="https://esdm-extensions.io/bpmn"
+    id="Definitions_todo"
+    targetNamespace="http://bpmn.io/schema/bpmn">
+
+  <bpmn:extensionElements>
+    <esdm:meta domain="todo"/>
+  </bpmn:extensionElements>
+
+  <bpmn:process id="Process_tasks" name="Tasks" isExecutable="true">
+    <bpmn:extensionElements>
+      <esdm:meta context="tasks" aggregate="task"/>
+    </bpmn:extensionElements>
+
+    <bpmn:startEvent id="Start_1" name="something to do">
+      <bpmn:outgoing>Flow_start_add</bpmn:outgoing>
+    </bpmn:startEvent>
+
+    <bpmn:userTask id="Task_add" name="add task">
+      <bpmn:extensionElements>
+        <esdm:meta state="open"/>
+        <esdm:field name="title" type="string"/>
+      </bpmn:extensionElements>
+      <bpmn:incoming>Flow_start_add</bpmn:incoming>
+      <bpmn:incoming>Flow_rename_add</bpmn:incoming>
+      <bpmn:incoming>Flow_complete_add</bpmn:incoming>
+      <bpmn:outgoing>Flow_add_rename</bpmn:outgoing>
+      <bpmn:outgoing>Flow_add_complete</bpmn:outgoing>
+      <bpmn:outgoing>Flow_add_delete</bpmn:outgoing>
+    </bpmn:userTask>
+
+    <bpmn:userTask id="Task_rename" name="rename task">
+      <bpmn:extensionElements>
+        <esdm:field name="title" type="string"/>
+      </bpmn:extensionElements>
+      <bpmn:incoming>Flow_add_rename</bpmn:incoming>
+      <bpmn:outgoing>Flow_rename_add</bpmn:outgoing>
+    </bpmn:userTask>
+
+    <!-- The event name is spelled out: the verb heuristic would derive "completion-set". -->
+    <bpmn:userTask id="Task_complete" name="set completion">
+      <bpmn:extensionElements>
+        <esdm:meta event="task-completion-changed"/>
+        <esdm:field name="completed" type="boolean"/>
+      </bpmn:extensionElements>
+      <bpmn:incoming>Flow_add_complete</bpmn:incoming>
+      <bpmn:outgoing>Flow_complete_add</bpmn:outgoing>
+    </bpmn:userTask>
+
+    <bpmn:userTask id="Task_delete" name="delete task">
+      <bpmn:extensionElements>
+        <esdm:meta state="deleted"/>
+      </bpmn:extensionElements>
+      <bpmn:incoming>Flow_add_delete</bpmn:incoming>
+      <bpmn:outgoing>Flow_delete_end</bpmn:outgoing>
+    </bpmn:userTask>
+
+    <bpmn:endEvent id="End_1" name="off the list">
+      <bpmn:incoming>Flow_delete_end</bpmn:incoming>
+    </bpmn:endEvent>
+
+    <bpmn:sequenceFlow id="Flow_start_add" sourceRef="Start_1" targetRef="Task_add"/>
+    <bpmn:sequenceFlow id="Flow_add_rename" sourceRef="Task_add" targetRef="Task_rename"/>
+    <bpmn:sequenceFlow id="Flow_rename_add" name="still open" sourceRef="Task_rename" targetRef="Task_add"/>
+    <bpmn:sequenceFlow id="Flow_add_complete" sourceRef="Task_add" targetRef="Task_complete"/>
+    <bpmn:sequenceFlow id="Flow_complete_add" name="still open" sourceRef="Task_complete" targetRef="Task_add"/>
+    <bpmn:sequenceFlow id="Flow_add_delete" sourceRef="Task_add" targetRef="Task_delete"/>
+    <bpmn:sequenceFlow id="Flow_delete_end" sourceRef="Task_delete" targetRef="End_1"/>
+  </bpmn:process>
+
+  <bpmndi:BPMNDiagram id="BPMNDiagram_1">
+    <bpmndi:BPMNPlane id="BPMNPlane_1" bpmnElement="Process_tasks">
+      <bpmndi:BPMNShape id="di_Start_1" bpmnElement="Start_1"><dc:Bounds x="180" y="258" width="36" height="36"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="di_Task_add" bpmnElement="Task_add"><dc:Bounds x="260" y="236" width="100" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="di_Task_rename" bpmnElement="Task_rename"><dc:Bounds x="440" y="120" width="100" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="di_Task_complete" bpmnElement="Task_complete"><dc:Bounds x="440" y="360" width="100" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="di_Task_delete" bpmnElement="Task_delete"><dc:Bounds x="620" y="236" width="100" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="di_End_1" bpmnElement="End_1"><dc:Bounds x="780" y="258" width="36" height="36"/></bpmndi:BPMNShape>
+
+      <bpmndi:BPMNEdge id="di_Flow_start_add" bpmnElement="Flow_start_add"><di:waypoint x="216" y="276"/><di:waypoint x="260" y="276"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="di_Flow_add_rename" bpmnElement="Flow_add_rename"><di:waypoint x="310" y="236"/><di:waypoint x="310" y="160"/><di:waypoint x="440" y="160"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="di_Flow_rename_add" bpmnElement="Flow_rename_add"><di:waypoint x="490" y="200"/><di:waypoint x="490" y="266"/><di:waypoint x="360" y="266"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="di_Flow_add_complete" bpmnElement="Flow_add_complete"><di:waypoint x="310" y="316"/><di:waypoint x="310" y="400"/><di:waypoint x="440" y="400"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="di_Flow_complete_add" bpmnElement="Flow_complete_add"><di:waypoint x="490" y="360"/><di:waypoint x="490" y="296"/><di:waypoint x="360" y="296"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="di_Flow_add_delete" bpmnElement="Flow_add_delete"><di:waypoint x="360" y="276"/><di:waypoint x="620" y="276"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="di_Flow_delete_end" bpmnElement="Flow_delete_end"><di:waypoint x="720" y="276"/><di:waypoint x="780" y="276"/></bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

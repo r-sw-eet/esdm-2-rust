@@ -1,0 +1,25 @@
+# Proposal 0001.
+apiVersion: schema.esdm.io/state-machine/v1
+kind: state-machine
+name: reader-lifecycle
+scope:
+  domain: library
+  boundedContext: members
+  aggregate: reader
+initial: registered
+states:
+  - { name: registered }
+  - { name: active }
+  - { name: blocked }
+  - { name: closed, final: true }
+transitions:
+  - { on: reader-registered, to: registered }
+  - { on: card-issued, to: active }
+  - { on: reader-blocked, to: blocked }
+  - { on: reader-unblocked, to: active }
+  - { on: account-closed, to: closed }
+admits:
+  - { command: issue-card, from: [registered] }
+  - { command: block-reader, from: [active] }
+  - { command: unblock-reader, from: [blocked] }
+  - { command: close-account, from: [registered, active] }

@@ -1,0 +1,13 @@
+[package]
+name = "esdm-feel"
+description = "FEEL subset of ESDM (proposals 0002 and 0005): lexer, parser, validator, mapping and Rust emission"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

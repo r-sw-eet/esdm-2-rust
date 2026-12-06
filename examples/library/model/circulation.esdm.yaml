@@ -1,0 +1,788 @@
+# ---- copies -----------------------------------------------------------------------------------
+# A copy carries the catalog words of its title and the position of its branch, because a
+# projection only reads event data (proposal 0006, implementation notes): the online catalog
+# searches copies, so it can count per branch and sort by the distance to a branch.
+apiVersion: schema.esdm.io/core/v1
+kind: aggregate
+name: copy
+scope:
+  domain: library
+  boundedContext: circulation
+identifiedBy:
+  source: state
+  field: id
+state:
+  type: object
+  properties:
+    id: { type: string }
+    titleId: { type: string, default: '' }
+    title: { type: string, default: '' }
+    branch: { type: string, default: '' }
+    inventoryNumber: { type: string, default: '' }
+    shelfMark: { type: string, default: '' }
+    heldFor: { type: string, default: '' }
+  required: [id, titleId, title, branch, inventoryNumber, shelfMark, heldFor]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: copy-added
+scope:
+  domain: library
+  boundedContext: circulation
+  aggregate: copy
+data:
+  type: object
+  properties:
+    id: { type: string }
+    titleId: { type: string }
+    title: { type: string }
+    authors: { type: string }
+    subjects:
+      type: array
+      items: { type: string }
+    genre: { type: string }
+    branch: { type: string }
+    lat: { type: number }
+    lng: { type: number }
+    inventoryNumber: { type: string }
+    shelfMark: { type: string }
+    status: { type: string, default: available }
+  required: [id, titleId, title, authors, subjects, genre, branch, lat, lng, inventoryNumber, shelfMark, status]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: copy-checked-out
+scope:
+  domain: library
+  boundedContext: circulation
+  aggregate: copy
+data:
+  type: object
+  properties:
+    id: { type: string }
+    title: { type: string }
+    readerId: { type: string }
+    email: { type: string }
+    dueAt: { type: string, format: date-time }
+    remindAt: { type: string, format: date-time }
+    status: { type: string, default: on-loan }
+  required: [id, title, readerId, email, dueAt, remindAt, status]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: copy-shelved
+scope:
+  domain: library
+  boundedContext: circulation
+  aggregate: copy
+data:
+  type: object
+  properties:
+    id: { type: string }
+    status: { type: string, default: available }
+  required: [id, status]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: copy-held
+scope:
+  domain: library
+  boundedContext: circulation
+  aggregate: copy
+data:
+  type: object
+  properties:
+    id: { type: string }
+    heldFor: { type: string }
+    status: { type: string, default: on-hold }
+  required: [id, heldFor, status]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: copy-withdrawn
+scope:
+  domain: library
+  boundedContext: circulation
+  aggregate: copy
+data:
+  type: object
+  properties:
+    id: { type: string }
+    reason: { type: string }
+    status: { type: string, default: withdrawn }
+  required: [id, reason, status]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: add-copy
+scope:
+  domain: library
+  boundedContext: circulation
+  aggregate: copy
+metadata:
+  annotations:
+    esdm-extensions.io/lifecycle: create
+data:
+  type: object
+  properties:
+    titleId: { type: string }
+    title: { type: string }
+    authors: { type: string }
+    subjects:
+      type: array
+      items: { type: string }
+    genre: { type: string }
+    branch: { type: string }
+    lat: { type: number }
+    lng: { type: number }
+    inventoryNumber: { type: string }
+    shelfMark: { type: string }
+  required: [titleId, title, authors, subjects, genre, branch, lat, lng, inventoryNumber, shelfMark]
+publishes:
+  - copy-added
+---
+# The desk scans the copy and the reader's card. The loan itself is opened by the policy
+# open-loan-on-check-out.
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: check-out-copy
+scope:
+  domain: library
+  boundedContext: circulation
+  aggregate: copy
+metadata:
+  annotations:
+    esdm-extensions.io/lifecycle: mutate
+data:
+  type: object
+  properties:
+    id: { type: string }
+    readerId: { type: string }
+    email: { type: string }
+    dueAt: { type: string, format: date-time }
+    remindAt: { type: string, format: date-time }
+  required: [id, readerId, email, dueAt, remindAt]
+publishes:
+  - copy-checked-out
+---
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: shelve-copy
+scope:
+  domain: library
+  boundedContext: circulation
+  aggregate: copy
+metadata:
+  annotations:
+    esdm-extensions.io/lifecycle: mutate
+data:
+  type: object
+  properties:
+    id: { type: string }
+  required: [id]
+publishes:
+  - copy-shelved
+---
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: hold-copy
+description: Puts a returned copy on the hold shelf for the reader who reserved it.
+scope:
+  domain: library
+  boundedContext: circulation
+  aggregate: copy
+metadata:
+  annotations:
+    esdm-extensions.io/lifecycle: mutate
+data:
+  type: object
+  properties:
+    id: { type: string }
+    heldFor: { type: string }
+  required: [id, heldFor]
+publishes:
+  - copy-held
+---
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: withdraw-copy
+description: Takes a damaged or lost copy out of the holdings.
+scope:
+  domain: library
+  boundedContext: circulation
+  aggregate: copy
+metadata:
+  annotations:
+    esdm-extensions.io/lifecycle: delete
+data:
+  type: object
+  properties:
+    id: { type: string }
+    reason: { type: string }
+  required: [id, reason]
+publishes:
+  - copy-withdrawn
+---
+# ---- loans ------------------------------------------------------------------------------------
+apiVersion: schema.esdm.io/core/v1
+kind: aggregate
+name: loan
+scope:
+  domain: library
+  boundedContext: circulation
+identifiedBy:
+  source: state
+  field: id
+state:
+  type: object
+  properties:
+    id: { type: string }
+    copyId: { type: string, default: '' }
+    readerId: { type: string, default: '' }
+    email: { type: string, default: '' }
+    title: { type: string, default: '' }
+    dueAt: { type: string, format: date-time, default: '' }
+    remindAt: { type: string, format: date-time, default: '' }
+    heldFor: { type: string, default: '' }
+    returnedOn: { type: string, format: date, default: '' }
+  required: [id, copyId, readerId, email, title, dueAt, remindAt, heldFor, returnedOn]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: loan-opened
+scope:
+  domain: library
+  boundedContext: circulation
+  aggregate: loan
+data:
+  type: object
+  properties:
+    id: { type: string }
+    copyId: { type: string }
+    readerId: { type: string }
+    email: { type: string }
+    title: { type: string }
+    dueAt: { type: string, format: date-time }
+    remindAt: { type: string, format: date-time }
+    status: { type: string, default: on-loan }
+  required: [id, copyId, readerId, email, title, dueAt, remindAt, status]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: loan-renewed
+scope:
+  domain: library
+  boundedContext: circulation
+  aggregate: loan
+data:
+  type: object
+  properties:
+    id: { type: string }
+    dueAt: { type: string, format: date-time }
+    remindAt: { type: string, format: date-time }
+    status: { type: string, default: on-loan }
+  required: [id, dueAt, remindAt, status]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: hold-placed
+scope:
+  domain: library
+  boundedContext: circulation
+  aggregate: loan
+data:
+  type: object
+  properties:
+    id: { type: string }
+    heldFor: { type: string }
+  required: [id, heldFor]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: borrower-reminded
+scope:
+  domain: library
+  boundedContext: circulation
+  aggregate: loan
+data:
+  type: object
+  properties:
+    id: { type: string }
+    email: { type: string }
+    title: { type: string }
+    dueAt: { type: string, format: date-time }
+    status: { type: string, default: reminded }
+  required: [id, email, title, dueAt, status]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: loan-overdue
+scope:
+  domain: library
+  boundedContext: circulation
+  aggregate: loan
+data:
+  type: object
+  properties:
+    id: { type: string }
+    status: { type: string, default: overdue }
+  required: [id, status]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: loan-returned
+scope:
+  domain: library
+  boundedContext: circulation
+  aggregate: loan
+data:
+  type: object
+  properties:
+    id: { type: string }
+    copyId: { type: string }
+    returnedOn: { type: string, format: date }
+    status: { type: string, default: returned }
+  required: [id, copyId, returnedOn, status]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: open-loan
+scope:
+  domain: library
+  boundedContext: circulation
+  aggregate: loan
+metadata:
+  annotations:
+    esdm-extensions.io/lifecycle: create
+data:
+  type: object
+  properties:
+    copyId: { type: string }
+    readerId: { type: string }
+    email: { type: string }
+    title: { type: string }
+    dueAt: { type: string, format: date-time }
+    remindAt: { type: string, format: date-time }
+  required: [copyId, readerId, email, title, dueAt, remindAt]
+publishes:
+  - loan-opened
+---
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: renew-loan
+scope:
+  domain: library
+  boundedContext: circulation
+  aggregate: loan
+metadata:
+  annotations:
+    esdm-extensions.io/lifecycle: mutate
+data:
+  type: object
+  properties:
+    id: { type: string }
+    dueAt: { type: string, format: date-time }
+    remindAt: { type: string, format: date-time }
+  required: [id, dueAt, remindAt]
+publishes:
+  - loan-renewed
+---
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: place-hold
+description: Reserves the copy of this loan for another reader (Vormerkung).
+scope:
+  domain: library
+  boundedContext: circulation
+  aggregate: loan
+metadata:
+  annotations:
+    esdm-extensions.io/lifecycle: mutate
+data:
+  type: object
+  properties:
+    id: { type: string }
+    heldFor: { type: string }
+  required: [id, heldFor]
+publishes:
+  - hold-placed
+---
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: remind-borrower
+scope:
+  domain: library
+  boundedContext: circulation
+  aggregate: loan
+metadata:
+  annotations:
+    esdm-extensions.io/lifecycle: mutate
+data:
+  type: object
+  properties:
+    id: { type: string }
+  required: [id]
+publishes:
+  - borrower-reminded
+---
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: mark-loan-overdue
+scope:
+  domain: library
+  boundedContext: circulation
+  aggregate: loan
+metadata:
+  annotations:
+    esdm-extensions.io/lifecycle: mutate
+data:
+  type: object
+  properties:
+    id: { type: string }
+  required: [id]
+publishes:
+  - loan-overdue
+---
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: return-loan
+scope:
+  domain: library
+  boundedContext: circulation
+  aggregate: loan
+metadata:
+  annotations:
+    esdm-extensions.io/lifecycle: mutate
+data:
+  type: object
+  properties:
+    id: { type: string }
+    returnedOn: { type: string, format: date }
+  required: [id, returnedOn]
+publishes:
+  - loan-returned
+---
+# Proposal 0005: a check-out opens the loan. The mapping renames the copy's id to the loan's copyId
+# and leaves the loan's own id out, so a new loan id is minted.
+apiVersion: schema.esdm.io/core/v1
+kind: policy
+name: open-loan-on-check-out
+metadata:
+  annotations:
+    esdm-extensions.io/mapping: >-
+      { copyId: id, readerId: readerId, email: email, title: title, dueAt: dueAt, remindAt: remindAt }
+scope:
+  domain: library
+deliveryGuarantee: at-most-once
+handles:
+  - boundedContext: circulation
+    aggregate: copy
+    event: copy-checked-out
+emits:
+  - boundedContext: circulation
+    aggregate: loan
+    command: open-loan
+---
+# Proposal 0007: a loan may be renewed at most twice. The rule counts the renewals of one loan
+# over its events, so it holds for every writer of loan-renewed.
+apiVersion: schema.esdm.io/core/v1
+kind: dynamic-consistency-boundary
+name: at-most-two-renewals
+description: A loan is renewed at most twice. A third renewal is refused.
+metadata:
+  annotations:
+    esdm-extensions.io/lang: feel
+scope:
+  domain: library
+  boundedContext: circulation
+identifiedBy:
+  - name: loan
+    source: command-payload
+    field: id
+consults:
+  - boundedContext: circulation
+    aggregate: loan
+    event: loan-renewed
+    criteria: event.id = loan
+invariants:
+  - name: two-renewals
+    rule: count(events[type = "loan-renewed"]) <= 2
+---
+# Proposal 0006: one instance per loan. It reminds the borrower at remindAt, turns the loan overdue
+# at dueAt and then charges the fee, and on the return puts the copy on the hold shelf when a
+# reader reserved it (proposal 0005 mapping inside emit), else back on the shelf. A renewal moves
+# both dates and starts over. The real library reminds 3 days before the due date; the dates come
+# with the loan, so a test sets them in the past to watch the timers fire.
+apiVersion: schema.esdm.io/core/v1
+kind: process-manager
+name: loan-watch
+metadata:
+  annotations:
+    esdm-extensions.io/lang: feel
+scope:
+  domain: library
+deliveryGuarantee: at-least-once
+idempotency:
+  owner: self
+  strategy: >-
+    The instance skips an event at or below the position it last applied. remind-borrower and
+    mark-loan-overdue are not admitted from the states their own events lead to, hold-copy and
+    shelve-copy only from on-loan, and charge-fine gets an identity derived from the reaction,
+    so a repeated command is rejected instead of applied twice.
+correlatedBy:
+  source: event-field
+  field: id
+state:
+  type: object
+  properties:
+    id: { type: string }
+    copyId: { type: string }
+    readerId: { type: string }
+    reminder: { type: string, format: date-time }
+    deadline: { type: string, format: date-time }
+    heldFor: { type: string }
+    returned: { type: boolean, default: false }
+startsWhen:
+  - { boundedContext: circulation, aggregate: loan, event: loan-opened }
+endsWhen:
+  - { name: returned, condition: state.returned = true }
+timers:
+  - { name: remind, at: reminder }
+  - { name: overdue, at: deadline }
+reactions:
+  - when: { boundedContext: circulation, aggregate: loan, event: loan-opened }
+    rule: >-
+      { set: { copyId: event.copyId, readerId: event.readerId, reminder: event.remindAt,
+      deadline: event.dueAt } }
+    setTimers: [remind]
+  - when: { boundedContext: circulation, aggregate: loan, event: loan-renewed }
+    rule: "{ set: { reminder: event.remindAt, deadline: event.dueAt } }"
+    cancelTimers: [overdue]
+    setTimers: [remind]
+  - when: { boundedContext: circulation, aggregate: loan, event: hold-placed }
+    rule: "{ set: { heldFor: event.heldFor } }"
+  - when: { timer: remind }
+    rule: '{ emit: { "remind-borrower": { id: state.id } } }'
+    emits:
+      - { boundedContext: circulation, aggregate: loan, command: remind-borrower }
+  # The overdue timer is armed only once the reminder is stored, so the two never race.
+  - when: { boundedContext: circulation, aggregate: loan, event: borrower-reminded }
+    rule: "{}"
+    setTimers: [overdue]
+  - when: { timer: overdue }
+    rule: '{ emit: { "mark-loan-overdue": { id: state.id } } }'
+    emits:
+      - { boundedContext: circulation, aggregate: loan, command: mark-loan-overdue }
+  - when: { boundedContext: circulation, aggregate: loan, event: loan-overdue }
+    rule: '{ emit: { "charge-fine": { readerId: state.readerId, loanId: state.id, amount: 200 } } }'
+    emits:
+      - { boundedContext: fines, aggregate: fine, command: charge-fine }
+  - when: { boundedContext: circulation, aggregate: loan, event: loan-returned }
+    rule: >-
+      { set: { returned: true }, emit: {
+      "hold-copy": if state.heldFor != null then { id: state.copyId, heldFor: state.heldFor } else null,
+      "shelve-copy": if state.heldFor = null then { id: state.copyId } else null } }
+    emits:
+      - { boundedContext: circulation, aggregate: copy, command: hold-copy }
+      - { boundedContext: circulation, aggregate: copy, command: shelve-copy }
+---
+# Proposal 0010: the reminder mail goes out after the reminder is stored, through the mailer.
+apiVersion: schema.esdm.io/core/v1
+kind: event-handler
+name: send-loan-reminder
+scope:
+  domain: library
+deliveryGuarantee: at-most-once
+idempotency:
+  owner: self
+  strategy: 'A replayed reminder sends the same mail again at worst.'
+handles:
+  - boundedContext: circulation
+    aggregate: loan
+    event: borrower-reminded
+sideEffects:
+  - type: external-call
+    externalSystem: mailer
+    rule: send-reminder to the borrower with the title and the due date
+---
+# ---- read side --------------------------------------------------------------------------------
+# Proposal 0009: the online catalog (OPAC). One row per copy, with the words of its title,
+# authors, subjects and genre, and the position of its branch. A search for "krimi" also finds
+# thrillers.
+apiVersion: schema.esdm.io/core/v1
+kind: read-model
+name: catalog
+metadata:
+  annotations:
+    esdm-extensions.io/search-fields: title^3, authors^2, subjects, genre
+    esdm-extensions.io/geo-point: lat, lng
+    esdm-extensions.io/search-synonyms: "krimi = thriller, kriminalroman"
+scope:
+  domain: library
+  boundedContext: circulation
+paradigm: search-index
+schema:
+  type: object
+  properties:
+    id: { type: string }
+    titleId: { type: string }
+    title: { type: string }
+    authors: { type: string }
+    subjects:
+      type: array
+      items: { type: string }
+    genre: { type: string }
+    branch: { type: string }
+    lat: { type: number }
+    lng: { type: number }
+    shelfMark: { type: string }
+    status: { type: string }
+  required: [id, titleId, title, authors, subjects, genre, branch, lat, lng, shelfMark, status]
+projections:
+  - boundedContext: circulation
+    aggregate: copy
+    event: copy-added
+    rule: Insert a row with the copy's fields.
+  - boundedContext: circulation
+    aggregate: copy
+    event: copy-checked-out
+    rule: Set status to the event's status.
+  - boundedContext: circulation
+    aggregate: copy
+    event: copy-shelved
+    rule: Set status to the event's status.
+  - boundedContext: circulation
+    aggregate: copy
+    event: copy-held
+    rule: Set status to the event's status.
+  - boundedContext: circulation
+    aggregate: copy
+    event: copy-withdrawn
+    rule: Delete the row.
+---
+apiVersion: schema.esdm.io/core/v1
+kind: query
+name: search-catalog
+description: >-
+  The catalog search. Every filter is optional. Without words, the query pages through all copies
+  by title, then branch.
+metadata:
+  annotations:
+    esdm-extensions.io/lang: feel
+    esdm-extensions.io/facets: genre, branch
+scope:
+  domain: library
+  boundedContext: circulation
+readModel: catalog
+paradigm: search-index
+parameters:
+  type: object
+  properties:
+    q: { type: string, maxLength: 100 }
+    genres:
+      type: array
+      items: { type: string }
+    branches:
+      type: array
+      items: { type: string }
+    status: { type: string, enum: [available, on-loan, on-hold] }
+    near: { type: string }
+    sort:
+      type: string
+      enum: ["relevance,title,branch", "title,branch", "distance,title"]
+      default: "relevance,title,branch"
+    page: { type: integer, minimum: 1, default: 1 }
+    pageSize: { type: integer, minimum: 1, maximum: 50, default: 10 }
+constraints:
+  - name: in-genres
+    rule: list contains(genres, row.genre)
+  - name: in-branches
+    rule: list contains(branches, row.branch)
+  - name: with-status
+    rule: row.status = status
+result:
+  type: array
+  items:
+    type: object
+---
+apiVersion: schema.esdm.io/core/v1
+kind: read-model
+name: loans
+scope:
+  domain: library
+  boundedContext: circulation
+paradigm: tabular
+schema:
+  type: object
+  properties:
+    id: { type: string }
+    copyId: { type: string }
+    readerId: { type: string }
+    title: { type: string }
+    dueAt: { type: string, format: date-time }
+    heldFor: { type: string, default: '' }
+    returnedOn: { type: string, default: '' }
+    status: { type: string }
+  required: [id, copyId, readerId, title, dueAt, heldFor, returnedOn, status]
+projections:
+  - boundedContext: circulation
+    aggregate: loan
+    event: loan-opened
+    rule: Insert a row with the loan's fields.
+  - boundedContext: circulation
+    aggregate: loan
+    event: loan-renewed
+    rule: Set dueAt and status to the event's.
+  - boundedContext: circulation
+    aggregate: loan
+    event: hold-placed
+    rule: Set heldFor to the event's.
+  - boundedContext: circulation
+    aggregate: loan
+    event: borrower-reminded
+    rule: Set status to the event's status.
+  - boundedContext: circulation
+    aggregate: loan
+    event: loan-overdue
+    rule: Set status to the event's status.
+  - boundedContext: circulation
+    aggregate: loan
+    event: loan-returned
+    rule: Set returnedOn and status to the event's.
+---
+# Proposal 0008: the loans of one reader or of one copy, by due date.
+apiVersion: schema.esdm.io/core/v1
+kind: query
+name: list-loans
+metadata:
+  annotations:
+    esdm-extensions.io/lang: feel
+scope:
+  domain: library
+  boundedContext: circulation
+readModel: loans
+parameters:
+  type: object
+  properties:
+    readerId: { type: string }
+    copyId: { type: string }
+    statuses:
+      type: array
+      items: { type: string }
+    sort:
+      type: string
+      enum: [dueAt, -dueAt]
+      default: dueAt
+    page: { type: integer, minimum: 1, default: 1 }
+    pageSize: { type: integer, minimum: 1, maximum: 100, default: 25 }
+constraints:
+  - name: of-reader
+    rule: row.readerId = readerId
+  - name: of-copy
+    rule: row.copyId = copyId
+  - name: in-statuses
+    rule: list contains(statuses, row.status)
+result:
+  type: array
+  items:
+    type: object

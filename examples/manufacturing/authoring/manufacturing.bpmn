@@ -1,0 +1,200 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Manufacturing, authored as BPMN (proposal 0003). A manufacturer's website takes
+  requests (RFQs); each one is answered with a quote (Angebot):
+    two pools      -> two bounded contexts + aggregates (Intake/request, Quoting/quote)
+    a message flow -> the policy draft-quote-on-request (a submitted request drafts a quote)
+    flow conditions-> [0002] FEEL guards (send when the product matches, accept when the
+                      quote is still valid, tagged and above the value threshold)
+    the flow graph -> the [0001] quote lifecycle (drafted -> sent -> accepted / rejected)
+  Intake carries no state hints on purpose: a request has no lifecycle, so no state
+  machine is emitted for it.
+
+  `bpmn-2-esdm examples/manufacturing` maps this to ESDM. The checked-in model/ is
+  hand-written and carries three things BPMN cannot express (the policy's field mapping
+  and its quantity > 0 constraint, and the typed items/defaults on tags and currency),
+  so mapping REPLACES it rather than reproducing it.
+-->
+<bpmn:definitions
+    xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+    xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI"
+    xmlns:dc="http://www.omg.org/spec/DD/20100524/DC"
+    xmlns:di="http://www.omg.org/spec/DD/20100524/DI"
+    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+    xmlns:esdm="https://esdm-extensions.io/bpmn"
+    id="Definitions_manufacturing"
+    targetNamespace="http://bpmn.io/schema/bpmn">
+
+  <bpmn:extensionElements>
+    <esdm:meta domain="manufacturing"/>
+  </bpmn:extensionElements>
+
+  <bpmn:collaboration id="Collaboration_1">
+    <bpmn:participant id="Participant_intake" name="Intake" processRef="Process_intake"/>
+    <bpmn:participant id="Participant_quoting" name="Quoting" processRef="Process_quoting"/>
+    <bpmn:messageFlow id="MF_draft" name="draft quote on request" sourceRef="Task_submit" targetRef="Task_draft"/>
+  </bpmn:collaboration>
+
+  <!-- ===================== Intake (aggregate: request) ===================== -->
+  <bpmn:process id="Process_intake" name="Intake" isExecutable="true">
+    <bpmn:extensionElements>
+      <esdm:meta context="intake" aggregate="request"/>
+    </bpmn:extensionElements>
+
+    <bpmn:startEvent id="Start_i" name="website enquiry">
+      <bpmn:outgoing>Flow_i_start_submit</bpmn:outgoing>
+    </bpmn:startEvent>
+
+    <bpmn:userTask id="Task_submit" name="submit request">
+      <bpmn:extensionElements>
+        <esdm:field name="customerName" type="string"/>
+        <esdm:field name="customerEmail" type="string"/>
+        <esdm:field name="product" type="string"/>
+        <esdm:field name="quantity" type="integer"/>
+        <esdm:field name="tags" type="array"/>
+      </bpmn:extensionElements>
+      <bpmn:incoming>Flow_i_start_submit</bpmn:incoming>
+      <bpmn:outgoing>Flow_i_submit_end</bpmn:outgoing>
+      <bpmn:outgoing>Flow_i_submit_withdraw</bpmn:outgoing>
+    </bpmn:userTask>
+
+    <bpmn:userTask id="Task_withdraw" name="withdraw request">
+      <bpmn:incoming>Flow_i_submit_withdraw</bpmn:incoming>
+      <bpmn:outgoing>Flow_i_withdraw_end</bpmn:outgoing>
+    </bpmn:userTask>
+
+    <bpmn:endEvent id="End_i_quoting" name="passed to quoting">
+      <bpmn:incoming>Flow_i_submit_end</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:endEvent id="End_i_withdrawn" name="request withdrawn">
+      <bpmn:incoming>Flow_i_withdraw_end</bpmn:incoming>
+    </bpmn:endEvent>
+
+    <bpmn:sequenceFlow id="Flow_i_start_submit" sourceRef="Start_i" targetRef="Task_submit"/>
+    <bpmn:sequenceFlow id="Flow_i_submit_end" sourceRef="Task_submit" targetRef="End_i_quoting"/>
+    <bpmn:sequenceFlow id="Flow_i_submit_withdraw" sourceRef="Task_submit" targetRef="Task_withdraw"/>
+    <bpmn:sequenceFlow id="Flow_i_withdraw_end" sourceRef="Task_withdraw" targetRef="End_i_withdrawn"/>
+  </bpmn:process>
+
+  <!-- ===================== Quoting (aggregate: quote) ====================== -->
+  <bpmn:process id="Process_quoting" name="Quoting" isExecutable="true">
+    <bpmn:extensionElements>
+      <esdm:meta context="quoting" aggregate="quote"/>
+    </bpmn:extensionElements>
+
+    <bpmn:startEvent id="Start_q" name="request received">
+      <bpmn:outgoing>Flow_q_start_draft</bpmn:outgoing>
+    </bpmn:startEvent>
+
+    <bpmn:serviceTask id="Task_draft" name="draft quote">
+      <bpmn:extensionElements>
+        <esdm:meta state="drafted"/>
+        <esdm:field name="requestId" type="string"/>
+        <esdm:field name="customerName" type="string"/>
+        <esdm:field name="product" type="string"/>
+        <esdm:field name="quantity" type="integer"/>
+        <esdm:field name="tags" type="array"/>
+      </bpmn:extensionElements>
+      <bpmn:incoming>Flow_q_start_draft</bpmn:incoming>
+      <bpmn:outgoing>Flow_q_draft_price</bpmn:outgoing>
+    </bpmn:serviceTask>
+
+    <!-- Pricing does not move the quote, and a sent quote may still be re-priced:
+         `from` states what the flow graph alone would read as drafted only. -->
+    <bpmn:userTask id="Task_price" name="price quote">
+      <bpmn:extensionElements>
+        <esdm:meta from="drafted sent"/>
+        <esdm:field name="amount" type="number"/>
+        <esdm:field name="currency" type="string"/>
+        <esdm:field name="validUntil" type="string"/>
+      </bpmn:extensionElements>
+      <bpmn:incoming>Flow_q_draft_price</bpmn:incoming>
+      <bpmn:outgoing>Flow_q_price_send</bpmn:outgoing>
+    </bpmn:userTask>
+
+    <bpmn:sendTask id="Task_send" name="send quote">
+      <bpmn:extensionElements>
+        <esdm:meta state="sent"/>
+      </bpmn:extensionElements>
+      <bpmn:incoming>Flow_q_price_send</bpmn:incoming>
+      <bpmn:outgoing>Flow_q_send_accept</bpmn:outgoing>
+      <bpmn:outgoing>Flow_q_send_reject</bpmn:outgoing>
+    </bpmn:sendTask>
+
+    <bpmn:userTask id="Task_accept" name="accept quote">
+      <bpmn:extensionElements>
+        <esdm:meta state="accepted"/>
+      </bpmn:extensionElements>
+      <bpmn:incoming>Flow_q_send_accept</bpmn:incoming>
+      <bpmn:outgoing>Flow_q_accept_end</bpmn:outgoing>
+    </bpmn:userTask>
+
+    <bpmn:userTask id="Task_reject" name="reject quote">
+      <bpmn:extensionElements>
+        <esdm:meta state="rejected"/>
+      </bpmn:extensionElements>
+      <bpmn:incoming>Flow_q_send_reject</bpmn:incoming>
+      <bpmn:outgoing>Flow_q_reject_end</bpmn:outgoing>
+    </bpmn:userTask>
+
+    <bpmn:endEvent id="End_q_accepted" name="order won">
+      <bpmn:incoming>Flow_q_accept_end</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:endEvent id="End_q_rejected" name="order lost">
+      <bpmn:incoming>Flow_q_reject_end</bpmn:incoming>
+    </bpmn:endEvent>
+
+    <bpmn:sequenceFlow id="Flow_q_start_draft" sourceRef="Start_q" targetRef="Task_draft"/>
+    <bpmn:sequenceFlow id="Flow_q_draft_price" sourceRef="Task_draft" targetRef="Task_price"/>
+    <bpmn:sequenceFlow id="Flow_q_price_send" sourceRef="Task_price" targetRef="Task_send">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">contains(product, "c")</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="Flow_q_send_accept" sourceRef="Task_send" targetRef="Task_accept">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">validUntil &gt;= today() and count(tags) &gt;= 1 and (if quantity &gt; 1 then amount * quantity &gt;= 5000 else amount &gt;= 99999)</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="Flow_q_send_reject" sourceRef="Task_send" targetRef="Task_reject"/>
+    <bpmn:sequenceFlow id="Flow_q_accept_end" sourceRef="Task_accept" targetRef="End_q_accepted"/>
+    <bpmn:sequenceFlow id="Flow_q_reject_end" sourceRef="Task_reject" targetRef="End_q_rejected"/>
+  </bpmn:process>
+
+  <bpmndi:BPMNDiagram id="BPMNDiagram_1">
+    <bpmndi:BPMNPlane id="BPMNPlane_1" bpmnElement="Collaboration_1">
+      <bpmndi:BPMNShape id="di_Participant_intake" bpmnElement="Participant_intake" isHorizontal="true">
+        <dc:Bounds x="160" y="80" width="1000" height="300"/>
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="di_Participant_quoting" bpmnElement="Participant_quoting" isHorizontal="true">
+        <dc:Bounds x="160" y="420" width="1000" height="300"/>
+      </bpmndi:BPMNShape>
+
+      <bpmndi:BPMNShape id="di_Start_i" bpmnElement="Start_i"><dc:Bounds x="250" y="172" width="36" height="36"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="di_Task_submit" bpmnElement="Task_submit"><dc:Bounds x="320" y="150" width="100" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="di_Task_withdraw" bpmnElement="Task_withdraw"><dc:Bounds x="480" y="270" width="100" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="di_End_i_quoting" bpmnElement="End_i_quoting"><dc:Bounds x="700" y="172" width="36" height="36"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="di_End_i_withdrawn" bpmnElement="End_i_withdrawn"><dc:Bounds x="700" y="292" width="36" height="36"/></bpmndi:BPMNShape>
+
+      <bpmndi:BPMNShape id="di_Start_q" bpmnElement="Start_q"><dc:Bounds x="250" y="512" width="36" height="36"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="di_Task_draft" bpmnElement="Task_draft"><dc:Bounds x="320" y="490" width="100" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="di_Task_price" bpmnElement="Task_price"><dc:Bounds x="480" y="490" width="100" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="di_Task_send" bpmnElement="Task_send"><dc:Bounds x="640" y="490" width="100" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="di_Task_accept" bpmnElement="Task_accept"><dc:Bounds x="820" y="450" width="100" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="di_Task_reject" bpmnElement="Task_reject"><dc:Bounds x="820" y="590" width="100" height="80"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="di_End_q_accepted" bpmnElement="End_q_accepted"><dc:Bounds x="980" y="472" width="36" height="36"/></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="di_End_q_rejected" bpmnElement="End_q_rejected"><dc:Bounds x="980" y="612" width="36" height="36"/></bpmndi:BPMNShape>
+
+      <bpmndi:BPMNEdge id="di_Flow_i_start_submit" bpmnElement="Flow_i_start_submit"><di:waypoint x="286" y="190"/><di:waypoint x="320" y="190"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="di_Flow_i_submit_end" bpmnElement="Flow_i_submit_end"><di:waypoint x="420" y="190"/><di:waypoint x="700" y="190"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="di_Flow_i_submit_withdraw" bpmnElement="Flow_i_submit_withdraw"><di:waypoint x="400" y="230"/><di:waypoint x="400" y="310"/><di:waypoint x="480" y="310"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="di_Flow_i_withdraw_end" bpmnElement="Flow_i_withdraw_end"><di:waypoint x="580" y="310"/><di:waypoint x="700" y="310"/></bpmndi:BPMNEdge>
+
+      <bpmndi:BPMNEdge id="di_Flow_q_start_draft" bpmnElement="Flow_q_start_draft"><di:waypoint x="286" y="530"/><di:waypoint x="320" y="530"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="di_Flow_q_draft_price" bpmnElement="Flow_q_draft_price"><di:waypoint x="420" y="530"/><di:waypoint x="480" y="530"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="di_Flow_q_price_send" bpmnElement="Flow_q_price_send"><di:waypoint x="580" y="530"/><di:waypoint x="640" y="530"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="di_Flow_q_send_accept" bpmnElement="Flow_q_send_accept"><di:waypoint x="740" y="510"/><di:waypoint x="780" y="510"/><di:waypoint x="780" y="490"/><di:waypoint x="820" y="490"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="di_Flow_q_send_reject" bpmnElement="Flow_q_send_reject"><di:waypoint x="740" y="550"/><di:waypoint x="780" y="550"/><di:waypoint x="780" y="630"/><di:waypoint x="820" y="630"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="di_Flow_q_accept_end" bpmnElement="Flow_q_accept_end"><di:waypoint x="920" y="490"/><di:waypoint x="980" y="490"/></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="di_Flow_q_reject_end" bpmnElement="Flow_q_reject_end"><di:waypoint x="920" y="630"/><di:waypoint x="980" y="630"/></bpmndi:BPMNEdge>
+
+      <bpmndi:BPMNEdge id="di_MF_draft" bpmnElement="MF_draft"><di:waypoint x="340" y="230"/><di:waypoint x="340" y="490"/></bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

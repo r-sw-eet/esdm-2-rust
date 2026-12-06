@@ -1,0 +1,110 @@
+# Generated stack: eventstore (EventSourcingDB + UI), readstore (MongoDB: read models, cursors,
+# statuses), api (HTTP only) and worker (subscriptions, process managers), one image in two roles.
+services:
+  eventstore:
+    image: thenativeweb/eventsourcingdb:1.3.0
+    restart: unless-stopped
+    command:
+      - run
+      # a stored data directory takes no token under 32 characters; this one is for the local stack only
+      - --api-token=dev-insecure-token-do-not-use-in-production
+      - --data-directory=/var/lib/esdb
+      - --http-enabled
+      - --https-enabled=false
+      - --with-ui
+    ports:
+      - "3000:3000"
+    volumes:
+      - esdb-data:/var/lib/esdb
+    healthcheck:
+      test: ["CMD", "eventsourcingdb", "diagnostics", "--url", "http://localhost:3000", "--api-token", "dev-insecure-token-do-not-use-in-production"]
+      # every second while it starts, every 30 s once it answers (Docker Engine 25 or later)
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
+      start_interval: 1s
+
+  readstore:
+    image: mongo:7
+    restart: unless-stopped
+    ports:
+      - "27018:27017"
+    volumes:
+      - mongo-data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      # every second while it starts, every 30 s once it answers (Docker Engine 25 or later)
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
+      start_interval: 1s
+
+  api:
+    build: .
+    # one image for both roles: the worker runs what the api was built from
+    image: ${COMPOSE_PROJECT_NAME:-{APP}}-app
+    restart: unless-stopped
+    # the same limit for every app container of the family
+    cpus: "2"
+    mem_limit: 1g
+    environment:
+      APP_ROLE: api
+      HTTP_PORT: "8080"
+      # HTTP worker threads, matched to the cpus limit
+      APP_CPUS: "2"
+      MONGO_DB: app
+      MONGO_URL: "mongodb://readstore:27017"
+      ESDB_URL: "http://eventstore:3000"
+      ESDB_API_TOKEN: dev-insecure-token-do-not-use-in-production
+    depends_on:
+      eventstore:
+        condition: service_healthy
+      readstore:
+        condition: service_healthy
+    # healthy once GET /health answers 200
+    healthcheck:
+      test: ["CMD", "app", "health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
+      start_interval: 1s
+    ports:
+      - "8080:8080"
+
+  worker:
+    build: .
+    # one image for both roles: the worker runs what the api was built from
+    image: ${COMPOSE_PROJECT_NAME:-{APP}}-app
+    restart: unless-stopped
+    # the same limit for every app container of the family
+    cpus: "2"
+    mem_limit: 1g
+    environment:
+      APP_ROLE: worker
+      MONGO_DB: app
+      MONGO_URL: "mongodb://readstore:27017"
+      ESDB_URL: "http://eventstore:3000"
+      ESDB_API_TOKEN: dev-insecure-token-do-not-use-in-production
+    depends_on:
+      eventstore:
+        condition: service_healthy
+      readstore:
+        condition: service_healthy
+    # alive while it runs its feeds, halted ones included, so a halt never restarts it
+    healthcheck:
+      test: ["CMD", "ops", "status", "--alive"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
+      start_interval: 1s
+
+# Domain console: this stack serves the 0004 dev contract (/_dev/*) - point the
+# esdm-vue-reader viewer at http://localhost:8080 for commands / read models / events.
+
+volumes:
+  esdb-data:
+  mongo-data:

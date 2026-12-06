@@ -1,0 +1,12 @@
+[package]
+name = "esdm-model"
+description = "Loads a directory of ESDM YAML documents into a resolved, typed model"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+yaml-rust2 = { version = "0.13", default-features = false }

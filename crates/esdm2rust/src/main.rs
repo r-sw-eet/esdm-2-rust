@@ -1,17 +1,13 @@
-mod adapter;
-mod config;
-mod project;
-mod rules;
-mod rust;
-
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use esdm_model::lint::EsdmLinter;
+use esdm_model::{Findings, create_model, load_directory};
 use serde_json::{Value, json};
 
-use crate::config::AppConfig;
+use esdm2rust::config::{self, AppConfig};
+use esdm2rust::{adapter, gates};
 
 #[derive(Parser)]
 #[command(name = "esdmgen", about = "ESDM model in, a runnable Rust app out")]
@@ -36,10 +32,13 @@ enum Commands {
         /// Output directory, relative to the app directory.
         #[arg(short, long)]
         out: Option<String>,
-        /// Skip the esdm lint gate.
+        /// The folder of the wiring files, relative to the app directory.
+        #[arg(short, long)]
+        wiring: Option<String>,
+        /// Skip the external esdm lint; the generator's own checks always run.
         #[arg(long)]
         skip_lint: bool,
-        /// Treat lint warnings as errors.
+        /// Treat every warning as an error.
         #[arg(long)]
         strict: bool,
     },
@@ -53,8 +52,8 @@ enum Commands {
 
 fn main() -> ExitCode {
     match Cli::parse().command {
-        Commands::Generate { app_dir, target, model, out, skip_lint, strict } => {
-            let request = Request { target, model, out, skip_lint, strict };
+        Commands::Generate { app_dir, target, model, out, wiring, skip_lint, strict } => {
+            let request = Request { target, model, out, wiring, skip_lint, strict };
             match generate(&app_dir, request) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(message) => {
@@ -88,12 +87,24 @@ struct Request {
     target: Option<String>,
     model: Option<String>,
     out: Option<String>,
+    wiring: Option<String>,
     skip_lint: bool,
     strict: bool,
 }
 
+/// Prints every finding; with `strict` a warning is an error. `what` starts the sentence that ends the run.
+fn report(findings: &Findings, strict: bool, what: &str) -> Result<(), String> {
+    let (warnings, strict_errors) = if strict { (&[][..], &findings.warnings[..]) } else { (&findings.warnings[..], &[][..]) };
+    warnings.iter().for_each(|warning| println!("  warning {warning}"));
+    let errors: Vec<&String> = findings.errors.iter().chain(strict_errors).collect();
+    errors.iter().for_each(|error| println!("  error {error}"));
+    if errors.is_empty() { Ok(()) } else { Err(format!("{what} - aborting before generation.")) }
+}
+
 fn generate(app_dir: &Path, request: Request) -> Result<(), String> {
-    let config = AppConfig::read(app_dir);
+    let (config, found) = AppConfig::read(app_dir);
+    let strict = request.strict || config.strict_lint;
+    report(&found, strict, "The configuration breaks a rule")?;
     let target = request
         .target
         .or(config.target.clone())
@@ -101,17 +112,33 @@ fn generate(app_dir: &Path, request: Request) -> Result<(), String> {
         .ok_or("No target adapter given (set `target:` in esdmgen.yaml or pass --target).")?;
     let model_dir = app_dir.join(request.model.or(config.model.clone()).unwrap_or_else(|| "model".to_owned()));
     let out_dir = app_dir.join(request.out.or(config.out.clone()).unwrap_or_else(|| "generated".to_owned()));
+    let wiring_dir = match request.wiring.as_ref().or(config.wiring.as_ref()) {
+        Some(given) => Some(app_dir.join(given)),
+        None => gates::wiring::wiring_dir(&model_dir),
+    };
     let adapter = adapter::find(&target)?;
 
+    // --skip-lint skips only the external esdm lint; the generator's own gates below always run.
     if !request.skip_lint {
-        lint(&model_dir, request.strict || config.strict_lint)?;
+        lint(&model_dir, strict)?;
     }
     println!("\nGenerating \"{}\" from {}\n", adapter.name(), model_dir.display());
-    let model = esdm_model::load_model(&model_dir).map_err(|e| e.to_string())?;
-    rules::validate_state_machines(&model, request.strict || config.strict_lint)?;
+    let read = || {
+        let model = create_model(&load_directory(&model_dir).map_err(|e| e.to_string())?, &config::model_options(&config.options)).map_err(|e| e.to_string())?;
+        if let Some(missing) = wiring_dir.as_ref().filter(|d| !d.is_dir()) {
+            return Err(format!("the wiring folder \"{}\" does not exist", missing.display()));
+        }
+        Ok((model, gates::wiring::load(wiring_dir.as_deref())?))
+    };
+    let (model, wiring) = read().or_else(|why: String| {
+        report(&Findings { errors: vec![format!("core: {why}")], warnings: Vec::new() }, strict, "The model cannot be read")?;
+        Err(why)
+    })?;
+    report(&gates::findings(&model, &wiring), strict, "The model breaks a rule")?;
+
     let mut options = config.options;
     options.insert("bpmnSource".to_owned(), Value::from(config::read_bpmn_source(app_dir)));
-    if let Some(dir) = rust::external::wiring_dir(&model_dir) {
+    if let Some(dir) = wiring_dir {
         options.insert("wiringDir".to_owned(), Value::from(dir.to_string_lossy().into_owned()));
     }
     let project = adapter.generate(&model, &options)?;
@@ -146,42 +173,4 @@ fn lint(model_dir: &Path, strict: bool) -> Result<(), String> {
         println!("Model passes esdm lint cleanly.");
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The todo app with its state machine edited, generated through the CLI path into the temp dir.
-    fn generate_todo(from: &str, to: &str, strict: bool) -> Result<(), String> {
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/todo/model");
-        let app = std::env::temp_dir().join(format!("esdm-0001-gate-{}-{}", std::process::id(), to.len() + usize::from(strict)));
-        let _ = std::fs::remove_dir_all(&app);
-        std::fs::create_dir_all(app.join("model")).unwrap();
-        for entry in std::fs::read_dir(&source).unwrap() {
-            let path = entry.unwrap().path();
-            let text = std::fs::read_to_string(&path).unwrap();
-            let text = if path.ends_with("task.statemachine.yaml") { text.replacen(from, to, 1) } else { text };
-            std::fs::write(app.join("model").join(path.file_name().unwrap()), text).unwrap();
-        }
-        // --skip-lint skips the external esdm lint only; the generator's own gates still run.
-        let request = Request { target: Some("rust-eventsourcingdb".to_owned()), model: None, out: None, skip_lint: true, strict };
-        let generated = generate(&app, request);
-        let _ = std::fs::remove_dir_all(&app);
-        generated
-    }
-
-    #[test]
-    fn generation_aborts_on_an_unreachable_state() {
-        let error = generate_todo("  - { name: deleted, final: true }", "  - { name: deleted, final: true }\n  - { name: archived }", false).unwrap_err();
-        assert!(error.contains("  error task.task: state \"archived\" is unreachable from \"open\""), "{error}");
-    }
-
-    #[test]
-    fn strict_turns_a_coverage_warning_into_an_abort() {
-        let uncovered = ("  - { on: task-deleted, to: deleted }", "  - { on: task-deleted, to: deleted }\n  - { on: task-added, to: deleted }");
-        assert!(generate_todo(uncovered.0, uncovered.1, false).is_ok());
-        let error = generate_todo(uncovered.0, uncovered.1, true).unwrap_err();
-        assert!(error.contains("2 unconditional transitions target \"deleted\""), "{error}");
-    }
 }

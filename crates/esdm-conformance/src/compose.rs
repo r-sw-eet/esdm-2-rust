@@ -7,22 +7,21 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const COMPOSE_FILES: [&str; 3] = ["compose.yaml", "compose.yml", "docker-compose.yml"];
+const OVERRIDE_FILES: [&str; 2] = ["compose.override.yaml", "compose.override.yml"];
 const DEFAULT_API_PORT: u16 = 8080;
+const CLOSED: &str = "http://127.0.0.1:1";
 
-pub fn find_compose_file(app_dir: &Path) -> Option<PathBuf> {
-    COMPOSE_FILES.iter().map(|name| app_dir.join(name)).find(|p| p.is_file())
+/// The files of a local stack. The override has the local secrets and switches on the console routes a scenario reads.
+pub fn compose_files(app_dir: &Path) -> Vec<PathBuf> {
+    let file = |names: &[&str]| names.iter().map(|name| app_dir.join(name)).find(|p| p.is_file());
+    file(&COMPOSE_FILES).into_iter().chain(file(&OVERRIDE_FILES)).collect()
 }
 
 /// Every service keeps its own definition; their host ports are reset and `api` is bound to
 /// loopback on `host_port`, so the stack cannot collide with a dev stack or another runner.
-#[cfg(test)]
-pub fn override_yaml(compose: &Value, host_port: u16) -> Result<String> {
-    override_yaml_with(compose, host_port, &[])
-}
-
-/// As [`override_yaml`], and `env` goes into every service built from the app (`api`, and a
-/// `worker` beside it), which then reach the host (the mock) too.
-pub fn override_yaml_with(compose: &Value, host_port: u16, env: &[(String, String)]) -> Result<String> {
+/// `env` goes into every service built from the app, which then reach the host (the mock) too. An outbound system
+/// `env` does not know gets a closed port: no run may call a real provider.
+pub fn override_yaml(compose: &Value, host_port: u16, env: &[(String, String)]) -> Result<String> {
     let Some(services) = compose.get("services").and_then(Value::as_object) else {
         bail!("the compose file has no `services`");
     };
@@ -38,11 +37,17 @@ pub fn override_yaml_with(compose: &Value, host_port: u16, env: &[(String, Strin
         } else {
             out.push_str("    ports: !reset []\n");
         }
-        if env.is_empty() || (name != "api" && service.get("build").is_none()) {
+        if name != "api" && service.get("build").is_none() {
+            continue;
+        }
+        let named = service.get("environment").and_then(Value::as_object).into_iter().flat_map(|e| e.keys());
+        let unknown = named.filter(|n| n.ends_with("_BASE_URL") && !env.iter().any(|(known, _)| known == *n));
+        let env: Vec<(String, String)> = env.iter().cloned().chain(unknown.map(|n| (n.clone(), CLOSED.to_owned()))).collect();
+        if env.is_empty() {
             continue;
         }
         out.push_str("    extra_hosts:\n      - \"host.docker.internal:host-gateway\"\n    environment:\n");
-        for (key, value) in env {
+        for (key, value) in &env {
             out.push_str(&format!("      {key}: {}\n", Value::from(value.as_str())));
         }
     }
@@ -79,8 +84,8 @@ pub struct Stack {
 }
 
 impl Stack {
-    pub fn new(project: String, app_dir: PathBuf, compose: PathBuf, overlay: PathBuf, log: PathBuf, keep: bool) -> Self {
-        Self { project, app_dir, files: vec![compose, overlay], log, keep, up: false }
+    pub fn new(project: String, app_dir: PathBuf, files: Vec<PathBuf>, log: PathBuf, keep: bool) -> Self {
+        Self { project, app_dir, files, log, keep, up: false }
     }
 
     pub fn project(&self) -> &str {
@@ -157,42 +162,8 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn override_resets_every_other_service_and_binds_api_to_loopback() {
-        let compose = json!({"services": {
-            "esdb": {"ports": ["3000:3000"]},
-            "api": {"ports": ["8080:3100"]},
-            "mongo": {"ports": ["27018:27017"]},
-        }});
-        let text = override_yaml(&compose, 18150).unwrap();
-        assert_eq!(
-            text,
-            "services:\n  esdb:\n    ports: !reset []\n  api:\n    ports: !override\n      - \"127.0.0.1:18150:3100\"\n  mongo:\n    ports: !reset []\n"
-        );
-    }
-
-    #[test]
     fn override_needs_an_api_service() {
-        assert!(override_yaml(&json!({"services": {"web": {}}}), 1).is_err());
-    }
-
-    #[test]
-    fn wired_apps_get_their_env_and_the_host_gateway() {
-        let compose = json!({"services": {"api": {"ports": ["8080:8080"]}}});
-        let env = [("PSP_WEBHOOK_SECRET".to_owned(), "c4".to_owned())];
-        let text = override_yaml_with(&compose, 18150, &env).unwrap();
-        // Without the gateway entry the container cannot resolve the mock's host name.
-        assert!(text.ends_with("    extra_hosts:\n      - \"host.docker.internal:host-gateway\"\n    environment:\n      PSP_WEBHOOK_SECRET: \"c4\"\n"));
-    }
-
-    #[test]
-    fn a_worker_built_from_the_app_gets_the_env_too_and_a_store_does_not() {
-        let compose = json!({"services": {"api": {"build": "."}, "worker": {"build": "."}, "readstore": {"image": "mongo:7"}}});
-        let env = [("POSTBOX_BASE_URL".to_owned(), "http://host.docker.internal:18159/postbox".to_owned())];
-        let text = override_yaml_with(&compose, 18150, &env).unwrap();
-        // The outbound handlers run in the worker; without the env they call the real provider.
-        let worker = &text[text.find("  worker:").unwrap()..];
-        assert!(worker.contains("POSTBOX_BASE_URL") && worker.contains("host-gateway"));
-        assert_eq!(text.matches("environment:").count(), 2, "api and worker only: {text}");
+        assert!(override_yaml(&json!({"services": {"web": {}}}), 1, &[]).is_err());
     }
 
     #[test]

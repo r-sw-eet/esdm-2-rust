@@ -54,7 +54,7 @@ fn collect(node: &Node, rule: &str, out: &mut Vec<FieldHint>) {
             record(l, r, rule, out);
             record(r, l, rule, out);
         }
-        Node::In { e, list } => {
+        Node::In { e, list, .. } => {
             if let Node::Id(name) = &**e {
                 list.iter()
                     .for_each(|item| add_literal(out, name, item, rule));

@@ -1,0 +1,17 @@
+# Aggregate state machine (proposal 0001). A removed user cannot be removed again.
+apiVersion: schema.esdm.io/state-machine/v1
+kind: state-machine
+name: user-lifecycle
+scope:
+  domain: accounts
+  boundedContext: identity
+  aggregate: user
+initial: active
+states:
+  - { name: active }
+  - { name: removed }
+transitions:
+  - { on: registered, to: active }
+  - { on: removed, to: removed }
+admits:
+  - { command: remove-user, from: [active] }

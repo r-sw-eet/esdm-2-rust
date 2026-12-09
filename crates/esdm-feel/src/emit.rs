@@ -29,7 +29,7 @@ impl Emitter {
 
     /// A Rust expression of type `Value`.
     pub fn value<S: Scope + ?Sized>(&self, node: &Node, scope: &S) -> Result<String, EmitError> {
-        self.emit(node, &|name: &str| scope.resolve(name), &[], None)
+        self.emit(node, &|name: &str| scope.resolve(name), &[])
     }
 
     /// A Rust `bool` expression: true only when the FEEL value is `true` (null fails a guard).
@@ -103,23 +103,22 @@ impl Emitter {
             .collect()
     }
 
-    /// `item` is the variable of the innermost list filter, whose properties shadow outer names.
+    /// `inner` are the names that a quantifier or a filter binds, the innermost last, with their code.
     fn emit(
         &self,
         node: &Node,
         scope: &dyn Scope,
-        locals: &[&str],
-        item: Option<&str>,
+        inner: &[(String, String)],
     ) -> Result<String, EmitError> {
         let rt = &self.runtime;
-        let sub = |n: &Node| self.emit(n, scope, locals, item);
+        let sub = |n: &Node| self.emit(n, scope, inner);
 
         Ok(match node {
             Node::Or(l, r) => format!("{rt}::or({}, || {})", sub(l)?, sub(r)?),
             Node::And(l, r) => format!("{rt}::and({}, || {})", sub(l)?, sub(r)?),
             Node::Not(e) => format!("{rt}::not({})", sub(e)?),
-            Node::Bin { op, l, r } => {
-                if let (Op::Add | Op::Sub, Node::Call { func, args }) = (op, &**r)
+            Node::Bin { op, l, r, time } => {
+                if let (Op::Add | Op::Sub, Node::Call { func, args, .. }) = (op, &**r)
                     && func == "duration"
                 {
                     check_arity(func, args)?;
@@ -127,31 +126,21 @@ impl Emitter {
                     let days = if *op == Op::Sub { -days } else { days };
                     return Ok(format!("{rt}::date_plus_days(&{}, {days})", sub(l)?));
                 }
-                format!("{rt}::{}(&{}, &{})", helper(*op), sub(l)?, sub(r)?)
+                format!("{rt}::{}{}(&{}, &{})", helper(*op), timed(*time), sub(l)?, sub(r)?)
             }
-            Node::In { e, list } => {
+            Node::In { e, list, time } => {
                 let items = list.iter().map(sub).collect::<Result<Vec<_>, _>>()?;
-                format!("{rt}::is_in(&{}, &[{}])", sub(e)?, items.join(", "))
+                format!("{rt}::is_in{}(&{}, &[{}])", timed(*time), sub(e)?, items.join(", "))
             }
-            Node::Id(name) => {
-                if locals.contains(&name.as_str()) {
-                    format!("{rt}::val({})", local(name))
-                } else if let Some(var) = item {
-                    if name == "item" {
-                        format!("{rt}::val({var})")
-                    } else {
-                        let outer = scope
-                            .resolve(name)
-                            .map_or_else(|| format!("{rt}::Value::Null"), |b| format!("{rt}::val(&{})", b.rust));
-                        format!("{rt}::member_or({var}, {name:?}, || {outer})")
-                    }
-                } else {
+            Node::Id(name) => match inner.iter().rev().find(|(bound, _)| bound == name) {
+                Some((_, code)) => code.clone(),
+                None => {
                     let binding = scope
                         .resolve(name)
                         .ok_or_else(|| EmitError::UnknownName(name.clone()))?;
                     format!("{rt}::val(&{})", binding.rust)
                 }
-            }
+            },
             Node::Str(s) => format!("{rt}::Value::from({s:?})"),
             Node::Num(v) => number_literal(rt, *v),
             Node::Bool(b) => format!("{rt}::Value::Bool({b})"),
@@ -174,23 +163,27 @@ impl Emitter {
                 collection,
                 predicate,
             } => {
-                let mut inner = locals.to_vec();
-                inner.push(variable);
+                let mut names = inner.to_vec();
+                names.push((variable.clone(), format!("{rt}::val({})", local(variable))));
                 format!(
-                    "{rt}::{}(&{}, |{}: &{rt}::Value| {rt}::truthy(&{}))",
+                    "{rt}::{}(&{}, |{}: &{rt}::Value| {})",
                     if *every { "every" } else { "some" },
                     sub(collection)?,
                     local(variable),
-                    self.emit(predicate, scope, &inner, item)?
+                    self.emit(predicate, scope, &names)?
                 )
             }
-            Node::Filter { list, predicate } => {
-                let depth = item.map_or(0, |v| v.trim_start_matches("_feel_item").parse::<usize>().unwrap_or(0) + 1);
+            Node::Filter { list, predicate, names } => {
+                let own = names.as_ref().ok_or(EmitError::Unchecked)?;
+                let depth = inner.iter().filter(|(name, code)| name == "item" && code.contains("_feel_item")).count();
                 let var = format!("_feel_item{depth}");
+                let mut names = inner.to_vec();
+                names.extend(own.iter().map(|name| (name.clone(), format!("{rt}::property({var}, {name:?})"))));
+                names.push(("item".to_owned(), format!("{rt}::val({var})")));
                 format!(
                     "{rt}::filter(&{}, |{var}: &{rt}::Value| {rt}::truthy(&{}))",
                     sub(list)?,
-                    self.emit(predicate, scope, locals, Some(&var))?
+                    self.emit(predicate, scope, &names)?
                 )
             }
             Node::Context(entries) => {
@@ -200,7 +193,7 @@ impl Emitter {
                     .collect::<Result<Vec<_>, EmitError>>()?;
                 format!("{rt}::context(vec![{}])", items.join(", "))
             }
-            Node::Call { func, args } => {
+            Node::Call { func, args, time } => {
                 check_arity(func, args)?;
                 let arg = |i: usize| sub(&args[i]);
                 match func.as_str() {
@@ -208,7 +201,7 @@ impl Emitter {
                     "now" => format!("{rt}::now()"),
                     "duration" => format!("{rt}::Value::from({}_i64)", duration_days(&args[0])?),
                     "date" | "count" | "sum" => format!("{rt}::{func}(&{})", arg(0)?),
-                    "list contains" => format!("{rt}::list_contains(&{}, &{})", arg(0)?, arg(1)?),
+                    "list contains" => format!("{rt}::list_contains{}(&{}, &{})", timed(*time), arg(0)?, arg(1)?),
                     "starts with" | "ends with" | "contains" => {
                         format!(
                             "{rt}::{}(&{}, &{})",
@@ -222,6 +215,11 @@ impl Emitter {
             }
         })
     }
+}
+
+/// The helpers that compare two values as instants have this ending.
+fn timed(time: bool) -> &'static str {
+    if time { "_time" } else { "" }
 }
 
 fn check_arity(func: &str, args: &[Node]) -> Result<(), EmitError> {
@@ -269,9 +267,9 @@ fn number_literal(rt: &str, v: f64) -> String {
 /// Weeks are days; months and years are not, since their length depends on the date.
 pub fn duration_days(node: &Node) -> Result<i64, EmitError> {
     let Node::Str(text) = node else {
-        return Err(EmitError::DurationNotLiteral);
+        return Err(EmitError::Duration);
     };
-    let unsupported = || EmitError::UnsupportedDuration(text.clone());
+    let unsupported = || EmitError::Duration;
     let body = text.strip_prefix('P').ok_or_else(unsupported)?;
     let (amount, unit) = body.split_at(body.len().saturating_sub(1));
     if amount.is_empty() || !amount.bytes().all(|b| b.is_ascii_digit()) {

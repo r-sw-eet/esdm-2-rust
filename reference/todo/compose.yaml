@@ -59,7 +59,7 @@ services:
     ports:
       - "8080:8080"
 
-# Domain console: this stack serves the 0004 dev contract (/_dev/*) - point the
+# Domain console: this stack serves the 1003 dev contract (/_dev/*) - point the
 # esdm-vue-reader viewer at http://localhost:8080 for commands / read models / events.
 
 volumes:

@@ -1,0 +1,29 @@
+# Proposals 0001 and 0002. An overdue loan cannot be renewed, and a reserved one cannot either
+# (the FEEL guard). That a loan is renewed at most twice is a rule over its renewals: the
+# boundary at-most-two-renewals (proposal 0007) keeps it.
+apiVersion: schema.esdm.io/state-machine/v1
+kind: state-machine
+name: loan-lifecycle
+scope:
+  domain: library
+  boundedContext: circulation
+  aggregate: loan
+initial: on-loan
+states:
+  - { name: on-loan }
+  - { name: reminded }
+  - { name: overdue }
+  - { name: returned, final: true }
+transitions:
+  - { on: loan-opened, to: on-loan }
+  - { on: loan-renewed, to: on-loan }
+  - { on: borrower-reminded, to: reminded }
+  - { on: loan-overdue, to: overdue }
+  - { on: loan-returned, to: returned }
+neutral: [hold-placed]
+admits:
+  - { command: renew-loan, from: [on-loan, reminded], when: 'heldFor = ""' }
+  - { command: place-hold, from: [on-loan, reminded, overdue], when: 'heldFor = ""' }
+  - { command: remind-borrower, from: [on-loan] }
+  - { command: mark-loan-overdue, from: [on-loan, reminded] }
+  - { command: return-loan, from: [on-loan, reminded, overdue] }

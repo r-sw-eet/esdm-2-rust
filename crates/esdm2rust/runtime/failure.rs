@@ -3,28 +3,36 @@
 //! durably, and the third halts the subscription on the event with its cursor before it.
 
 use std::any::Any;
-use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::time::Duration;
 
 use futures::FutureExt;
 
 use crate::error::ApiError;
-use crate::registry::{Registry, Slot};
+use crate::registry::{Ended, Halt, Registry, Slot};
 
 /// Real failures of one event (or one read) before the subscription halts.
 pub const DETERMINISTIC_ATTEMPTS: usize = 3;
 pub const INITIAL_DELAY: Duration = Duration::from_millis(500);
 pub const MAX_DELAY: Duration = Duration::from_secs(30);
 
-/// Why a step did not finish; a transient one (a lost race, an unreachable store) is retried without limit.
+/// What a failure means for the event or the command it happened on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureKind {
+    /// A lost race or an unreachable store: retried without limit, never counted.
+    Transient,
+    /// The domain refused the command: its answer, so the reaction is done.
+    Refusal,
+    /// Anything else: counted, and the third one halts.
+    Fatal,
+}
+
+/// Why a step did not finish.
 #[derive(Debug, Clone)]
 pub struct Failure {
-    pub transient: bool,
+    pub kind: FailureKind,
     /// A store refused the app's own settings (D4): never transient, and exit 78 at boot.
     pub misconfigured: bool,
-    /// A capability of an external system with no declared call: logged, never counted.
-    pub not_wired: bool,
     pub message: String,
 }
 
@@ -34,13 +42,24 @@ impl std::fmt::Display for Failure {
     }
 }
 
+impl std::error::Error for Failure {}
+
 impl Failure {
     pub fn transient(message: impl Into<String>) -> Self {
-        Self { transient: true, misconfigured: false, not_wired: false, message: message.into() }
+        Self { kind: FailureKind::Transient, misconfigured: false, message: message.into() }
     }
 
     pub fn fatal(message: impl Into<String>) -> Self {
-        Self { transient: false, misconfigured: false, not_wired: false, message: message.into() }
+        Self { kind: FailureKind::Fatal, misconfigured: false, message: message.into() }
+    }
+
+    /// A failure of a store: an outage is transient, anything else counts.
+    pub fn of_store(outage: bool, misconfigured: bool, message: String) -> Self {
+        Self { misconfigured, ..if outage && !misconfigured { Self::transient(message) } else { Self::fatal(message) } }
+    }
+
+    pub fn is_transient(&self) -> bool {
+        self.kind == FailureKind::Transient
     }
 
     /// A panic is a bug in the step, so it counts like any other failure that is not transient.
@@ -90,13 +109,20 @@ impl From<mongodb::error::Error> for Failure {
             ErrorKind::Io(_) | ErrorKind::ConnectionPoolCleared { .. } | ErrorKind::ServerSelection { .. }
         ) || code.is_some_and(|c| MONGO_TRANSIENT_CODES.contains(&c))
             || MONGO_RETRY_LABELS.iter().any(|l| error.contains_label(l));
-        Self { transient: unreachable && !misconfigured, misconfigured, not_wired: false, message: crate::error::chain(&error) }
+        Self::of_store(unreachable, misconfigured, crate::error::chain(&error))
     }
 }
 
 impl From<ApiError> for Failure {
     fn from(error: ApiError) -> Self {
-        Self { transient: error.is_transient(), misconfigured: error.is_misconfigured(), not_wired: false, message: error.halt_text() }
+        let kind = if error.is_transient() {
+            FailureKind::Transient
+        } else if error.is_refusal() {
+            FailureKind::Refusal
+        } else {
+            FailureKind::Fatal
+        };
+        Self { kind, misconfigured: error.is_misconfigured(), message: error.halt_text() }
     }
 }
 
@@ -106,25 +132,90 @@ pub fn classify(error: impl Into<Failure>) -> Failure {
     error.into()
 }
 
-/// The retry delay: doubling from `first`, never above `max`.
-#[derive(Debug, Clone, Copy)]
-pub struct Pace {
-    pub first: Duration,
-    pub max: Duration,
-}
-
-impl Pace {
-    pub const DEFAULT: Self = Self { first: INITIAL_DELAY, max: MAX_DELAY };
-
-    pub fn delay(&self, attempt: usize) -> Duration {
-        let factor = 1u32 << attempt.saturating_sub(1).min(16);
-        self.first.saturating_mul(factor).min(self.max)
+impl From<tokio::task::JoinError> for Failure {
+    /// The app has no shutdown that cancels a handler, so a stray cancel is retried, never counted.
+    fn from(error: tokio::task::JoinError) -> Self {
+        if error.is_panic() { Self::panicked(error.into_panic()) } else { Self::transient(format!("the step did not finish: {error}")) }
     }
 }
 
-/// M5 `delay` with the family's pace: `min(30 s, 500 ms * 2^(attempt-1))`.
+impl Failure {
+    /// Any error by its chain of causes, the error itself first: the first link a store or a transport knows decides.
+    #[allow(dead_code, reason = "only errors that wrap another one are read this way")]
+    pub fn of(error: &(dyn std::error::Error + 'static)) -> Self {
+        let read = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let links = std::iter::successors(Some(error), |e| e.source()).take(crate::error::MAX_CAUSES);
+            let known = links.into_iter().find_map(|link| {
+                link.downcast_ref::<mongodb::error::Error>().map(|e| Self::from(e.clone())).or_else(|| crate::store::known(link)).or_else(|| broken_line(link))
+            });
+            let message = crate::error::chain(error);
+            if message == UNREADABLE_ERROR {
+                return Self::fatal(message);
+            }
+            known.map_or_else(|| Self::fatal(message.clone()), |known| Self { message: message.clone(), ..known })
+        }));
+        read.unwrap_or_else(|panic| {
+            discard(panic);
+            Self::fatal(UNREADABLE_ERROR)
+        })
+    }
+}
+
+/// A connection that was refused, broke off or gave no answer in time.
+fn broken_line(error: &(dyn std::error::Error + 'static)) -> Option<Failure> {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionRefused, ConnectionReset, Interrupted, NotConnected, TimedOut, UnexpectedEof};
+    let io = error.downcast_ref::<std::io::Error>()?;
+    let broken = matches!(io.kind(), BrokenPipe | ConnectionAborted | ConnectionRefused | ConnectionReset | Interrupted | NotConnected | TimedOut | UnexpectedEof);
+    broken.then(|| Failure::transient(io.to_string()))
+}
+
+/// M5 `delay`: the pause before attempt `attempt + 1`, 500 ms doubling up to 30 s.
 pub fn delay(attempt: usize) -> Duration {
-    Pace::DEFAULT.delay(attempt)
+    INITIAL_DELAY.saturating_mul(1 << attempt.saturating_sub(1).min(16)).min(MAX_DELAY)
+}
+
+/// Every pause of the rule.
+pub async fn pause(wait: Duration) {
+    tokio::time::sleep(paced(wait)).await;
+}
+
+/// The pause as it is; a test records it and makes it short.
+pub fn paced(wait: Duration) -> Duration {
+    #[cfg(test)]
+    if let Some(short) = pauses::recorded(wait) {
+        return short;
+    }
+    wait
+}
+
+#[cfg(test)]
+#[allow(dead_code, reason = "only tests of the rule ask for the pauses")]
+pub mod pauses {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    static TAKEN: Mutex<Option<(Duration, Vec<Duration>)>> = Mutex::new(None);
+
+    /// From here on every pause is recorded and lasts 1 ms.
+    pub fn record() {
+        each_lasts(Duration::from_millis(1));
+    }
+
+    pub fn each_lasts(time: Duration) {
+        *TAKEN.lock().expect("the pauses") = Some((time, Vec::new()));
+    }
+
+    pub fn taken() -> Vec<Duration> {
+        TAKEN.lock().expect("the pauses").as_ref().map(|(_, taken)| taken.clone()).unwrap_or_default()
+    }
+
+    pub fn recorded(wait: Duration) -> Option<Duration> {
+        let mut taken = TAKEN.lock().expect("the pauses");
+        taken.as_mut().map(|(time, taken)| {
+            taken.push(wait);
+            *time
+        })
+    }
 }
 
 /// A step that passed; `troubled` when the event failed before, here or before a restart, so its
@@ -135,153 +226,80 @@ pub struct Passed<T> {
     pub troubled: bool,
 }
 
-/// One step of an event under the rule; `None` once the subscription halted on it. The last step of
-/// an event `settle`s it: a count stored by an earlier run goes, even when this run passed at once.
-pub async fn value_or_halt<T, Fut>(registry: &Registry, id: &str, pace: Pace, slot: &Slot, settle: bool, troubled: bool, mut step: impl FnMut() -> Fut) -> Option<Passed<T>>
+/// How a step under the rule ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Tried<T> {
+    Passed(Passed<T>),
+    /// It failed for good, and the stored cursor is past the event already.
+    Past,
+    /// The subscription halted, or it ended before the next try: the event comes again after the cursor.
+    Open,
+    /// The subscription has no document any more, so nothing could hold the halt.
+    Lost,
+}
+
+/// M5 `value_or_halt`: runs a step until it passes, the subscription halts on it or the feed has `ended`. A transient
+/// failure neither counts nor forgives. A step that is not the last of its event (the lane key) passes without
+/// `settle`: the counts stored by an earlier run stay until the event is handled.
+pub async fn value_or_halt<T, Fut>(registry: &Registry, id: &str, slot: &Slot, ended: &Ended, settle: bool, troubled: bool, mut step: impl FnMut() -> Fut) -> Tried<T>
 where
     Fut: Future<Output = Result<T, Failure>>,
 {
-    let stored = registry.failures_of(id, slot) > 0;
+    let mut failures = registry.failures_of(id, slot);
     for tries in 1.. {
         // The step starts inside the guard, so a panic while it is built is caught as well.
         let failure = match AssertUnwindSafe(async { step().await }).catch_unwind().await {
             Ok(Ok(value)) => {
-                let troubled = troubled || tries > 1 || stored;
+                let troubled = troubled || tries > 1 || failures > 0 || registry.is_troubled(id, slot);
                 if settle && troubled {
                     registry.passed(id, slot).await;
                 }
-                return Some(Passed { value, troubled });
+                return Tried::Passed(Passed { value, troubled });
             }
             Ok(Err(failure)) => failure,
             Err(panic) => Failure::panicked(panic),
         };
-        if !registry.failed(id, slot, &failure).await {
-            return None;
+        if !failure.is_transient() {
+            failures += 1;
+            if failures >= DETERMINISTIC_ATTEMPTS {
+                return match registry.halt(id, slot, &failure.message, failures).await {
+                    Halt::Stored => Tried::Open,
+                    Halt::Past => {
+                        registry.passed(id, slot).await;
+                        Tried::Past
+                    }
+                    Halt::Lost => Tried::Lost,
+                };
+            }
+            registry.failed(id, slot, &failure.message, failures).await;
+        } else if !ended.is_ended() {
+            registry.retrying(id, slot, &failure.message, failures).await;
         }
-        let delay = pace.delay(tries);
-        tracing::warn!(subscription = id, event = %slot.id, r#type = %slot.ty, transient = failure.transient, error = %failure.message, ?delay, "retrying");
-        tokio::time::sleep(delay).await;
+        if ended.is_ended() {
+            return Tried::Open;
+        }
+        let wait = delay(tries);
+        tracing::warn!(subscription = id, event = %slot.id, r#type = %slot.ty, transient = failure.is_transient(), failures, error = %failure.message, ?wait, "retrying");
+        tokio::select! {
+            () = pause(wait) => {}
+            () = ended.ended() => return Tried::Open,
+        }
     }
     unreachable!("the tries never run out")
 }
 
-/// M5 `handle_or_halt`: the last step of an event; `true` once it passed, `false` once the
-/// subscription halted on it. `troubled` carries over an earlier step's failures.
-pub async fn handle_or_halt<Fut>(registry: &Registry, id: &str, pace: Pace, slot: &Slot, troubled: bool, step: impl FnMut() -> Fut) -> bool
+/// M5 `read_or_halt`: one read of the feed.
+pub async fn read_or_halt<T, Fut>(registry: &Registry, id: &str, after: Option<i64>, ended: &Ended, step: impl FnMut() -> Fut) -> Tried<T>
+where
+    Fut: Future<Output = Result<T, Failure>>,
+{
+    value_or_halt(registry, id, &Slot::read(after), ended, true, false, step).await
+}
+
+/// M5 `handle_or_halt`: the last step of an event.
+pub async fn handle_or_halt<Fut>(registry: &Registry, id: &str, slot: &Slot, ended: &Ended, troubled: bool, step: impl FnMut() -> Fut) -> Tried<()>
 where
     Fut: Future<Output = Result<(), Failure>>,
 {
-    value_or_halt(registry, id, pace, slot, true, troubled, step).await.is_some()
-}
-
-/// M5 `read_or_halt` (D3): a failed read of the feed after the cursor, under the same rule. A
-/// transient one waits out the backoff; any other one counts as an attempt at the cursor. False
-/// once the subscription halted on the read.
-pub async fn read_or_halt(registry: &Registry, id: &str, pace: Pace, slot: &Slot, failure: &Failure, tries: usize) -> bool {
-    if !registry.failed(id, slot, failure).await {
-        return false;
-    }
-    let delay = pace.delay(tries);
-    tracing::warn!(subscription = id, after = %slot.id, transient = failure.transient, error = %failure.message, ?delay, "feed read failed, reconnecting");
-    tokio::time::sleep(delay).await;
-    true
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A panic payload whose drop panics again.
-    struct Bomb;
-
-    impl Drop for Bomb {
-        fn drop(&mut self) {
-            panic!("the payload blew up");
-        }
-    }
-
-    #[test]
-    fn a_panic_whose_payload_cannot_be_read_is_an_unreadable_error_and_reading_it_never_panics() {
-        let text = |payload: Box<dyn Any + Send>| std::panic::catch_unwind(AssertUnwindSafe(|| Failure::panicked(payload))).map(|f| (f.message, f.transient));
-        assert_eq!(text(Box::new("index out of bounds")).ok(), Some(("panicked: index out of bounds".to_owned(), false)));
-        assert_eq!(text(Box::new(String::from("no such field"))).ok(), Some(("panicked: no such field".to_owned(), false)));
-        assert_eq!(text(Box::new(42_u8)).ok(), Some((UNREADABLE_ERROR.to_owned(), false)));
-        assert_eq!(text(Box::new(Bomb)).ok(), Some((UNREADABLE_ERROR.to_owned(), false)), "reading the payload panicked");
-    }
-
-    #[tokio::test]
-    async fn an_earlier_step_that_passes_keeps_the_count_of_its_event() {
-        // A crash loop: the event failed twice before the restart; its lane key passes, then it fails once more.
-        let registry = Registry::memory();
-        registry.register("s").await;
-        let slot = crate::registry::Slot::event("5", "t");
-        for _ in 0..2 {
-            registry.failed("s", &slot, &Failure::fatal("boom")).await;
-        }
-        let restarted = registry.restarted();
-        restarted.register("s").await;
-        let fast = Pace { first: Duration::from_millis(1), max: Duration::from_millis(1) };
-        assert_eq!(value_or_halt(&restarted, "s", fast, &slot, false, false, || async { Ok::<_, Failure>(1) }).await, Some(Passed { value: 1, troubled: true }));
-        assert!(!handle_or_halt(&restarted, "s", fast, &slot, true, || async { Err(Failure::fatal("boom")) }).await, "the third failure halts");
-        assert!(restarted.is_halted("s"));
-    }
-
-    #[tokio::test]
-    async fn a_first_try_pass_after_a_restart_clears_the_count_stored_before_it() {
-        let registry = Registry::memory();
-        registry.register("s").await;
-        let slot = crate::registry::Slot::event("5", "t");
-        for _ in 0..2 {
-            registry.failed("s", &slot, &Failure::fatal("boom")).await;
-        }
-        let restarted = registry.restarted();
-        restarted.register("s").await;
-        let fast = Pace { first: Duration::from_millis(1), max: Duration::from_millis(1) };
-        assert!(handle_or_halt(&restarted, "s", fast, &slot, false, || async { Ok(()) }).await);
-        let again = registry.restarted();
-        again.register("s").await;
-        assert!(again.failed("s", &slot, &Failure::fatal("boom")).await, "the count stored before the restart outlived the pass");
-    }
-
-    #[test]
-    fn the_backoff_doubles_and_stops_at_30_seconds() {
-        // A fixed 1 s retry, the old projection loop, would give 1 s at every step.
-        let delays: Vec<u64> = (1..=9).map(|a| delay(a).as_millis() as u64).collect();
-        assert_eq!(delays, [500, 1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000]);
-        assert_eq!(delay(usize::MAX), MAX_DELAY);
-    }
-
-    #[test]
-    fn a_lost_race_is_transient_but_a_domain_refusal_is_not() {
-        assert!(classify(ApiError::concurrency_conflict("check-out")).transient);
-        assert!(classify(ApiError::conflict("x", &[("errorCode", "CONCURRENT_WRITE")])).transient);
-        // Treating every 409 alike would retry a refusal forever or drop a lost race.
-        assert!(!classify(ApiError::conflict("not allowed", &[("errorCode", "ILLEGAL_TRANSITION")])).transient);
-    }
-
-    // An index of the same name or keys with another definition needs an operator: exit 78 at boot, never a crash loop.
-    #[tokio::test]
-    async fn a_conflicting_read_store_index_is_a_configuration_error_on_the_real_store() {
-        let Ok(url) = std::env::var("STORE_TEST_MONGODB_URL") else { return };
-        let db = mongodb::Client::with_uri_str(&url).await.unwrap().database(&format!("failure_test_{}", uuid::Uuid::new_v4().simple()));
-        let rows = db.collection::<mongodb::bson::Document>("rows");
-        let index = |keys: mongodb::bson::Document, name: &str, unique: bool| {
-            mongodb::IndexModel::builder().keys(keys).options(mongodb::options::IndexOptions::builder().name(name.to_owned()).unique(unique).build()).build()
-        };
-        rows.create_index(index(mongodb::bson::doc! { "email": 1 }, "by_email", false)).await.unwrap();
-        let options = rows.create_index(index(mongodb::bson::doc! { "email": 1 }, "by_email", true)).await.unwrap_err();
-        let keys = rows.create_index(index(mongodb::bson::doc! { "name": 1 }, "by_email", false)).await.unwrap_err();
-        let name = rows.create_index(index(mongodb::bson::doc! { "email": 1 }, "email_again", false)).await.unwrap_err();
-        // MongoDB 7 answers 86 for the same name with other keys or options, 85 for the same keys under another name.
-        assert_eq!([&options, &keys, &name].map(mongo_code), [Some(86), Some(86), Some(85)]);
-        // It never answers 68 to a createIndex any more; an older server's IndexAlreadyExists stays a setting.
-        let exists: mongodb::error::CommandError =
-            mongodb::bson::from_document(mongodb::bson::doc! { "code": 68, "codeName": "IndexAlreadyExists", "errmsg": "Index with name: by_a already exists" }).unwrap();
-        let exists = mongodb::error::Error::from(mongodb::error::ErrorKind::Command(exists));
-        for refused in [options, keys, name, exists] {
-            let failure = Failure::from(refused);
-            assert!(failure.misconfigured && !failure.transient, "{}", failure.message);
-        }
-        db.drop().await.unwrap();
-    }
+    value_or_halt(registry, id, slot, ended, true, troubled, step).await
 }

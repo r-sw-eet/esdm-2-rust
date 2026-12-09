@@ -20,6 +20,7 @@ transitions:
   - { on: borrower-reminded, to: reminded }
   - { on: loan-overdue, to: overdue }
   - { on: loan-returned, to: returned }
+neutral: [hold-placed]
 admits:
   - { command: renew-loan, from: [on-loan, reminded], when: 'heldFor = ""' }
   - { command: place-hold, from: [on-loan, reminded, overdue], when: 'heldFor = ""' }

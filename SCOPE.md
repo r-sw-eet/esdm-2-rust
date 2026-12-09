@@ -88,7 +88,7 @@ All three are strings the emitted code builds itself, so there is no marshaller 
 | command HTTP                  | `POST /{context}/{command}` axum handler                                                                            |
 | policy (reaction)             | an event handler that builds a command and runs it through the same command path                                    |
 | GWT feature / scenario        | `#[test]` using an emitted `given(..).when(..).then(..)` helper over `handle`/`apply`                               |
-| 0004 dev contract             | `/_dev/catalog`, `/_dev/bpmn`, `/_dev/events` + permissive CORS (tower-http)                                        |
+| 1003 dev contract             | `/_dev/catalog`, `/_dev/bpmn`, `/_dev/events` + permissive CORS (tower-http)                                        |
 | 0007 boundary                 | an extra `is_eventql_query_true` precondition, bounded by the read position                                         |
 | 0006 process manager          | `src/processes.rs`: one `Process` per manager; feed, timers and one Mongo document per instance in `src/process.rs` |
 | 0008 query parameters         | FEEL constraints as Mongo filter documents, `{ items, total }`, pages, the sort copy `_sort.<field>`                |
@@ -167,7 +167,7 @@ converge, queries answer.
 **Phase 5 - emitted tests.** GWT features -> `#[test]`. Gate: `cargo test` green in every
 generated example.
 
-**Phase 6 - 0004 + C4.** Dev contract and the C4 runner. Gate: `todo`, `orders` and
+**Phase 6 - 1003 + C4.** Dev contract and the C4 runner. Gate: `todo`, `orders` and
 `manufacturing` match the golden observations with no unregistered divergence. Cross-repo edit in
 `esdm-extensions` (the `rust` slug in `targets:` and the runner in the README) stays uncommitted.
 

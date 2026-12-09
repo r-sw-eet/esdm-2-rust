@@ -1,0 +1,28 @@
+{
+  "suite": "store-time",
+  "function": "store.load and store.observe, the time of an event",
+  "description": "The time of an event as a store writes it, read as an instant. The value is that instant in UTC with milliseconds, the rest cut off.",
+  "cases": [
+    {"id":"no-fraction","input":{"time":"2026-05-06T07:08:09Z"},"expect":{"value":"2026-05-06T07:08:09.000Z"}},
+    {"id":"1-digit","input":{"time":"2026-05-06T07:08:09.1Z"},"expect":{"value":"2026-05-06T07:08:09.100Z"}},
+    {"id":"2-digits","input":{"time":"2026-05-06T07:08:09.12Z"},"expect":{"value":"2026-05-06T07:08:09.120Z"}},
+    {"id":"3-digits","input":{"time":"2026-05-06T07:08:09.123Z"},"expect":{"value":"2026-05-06T07:08:09.123Z"}},
+    {"id":"4-digits","input":{"time":"2026-05-06T07:08:09.1234Z"},"expect":{"value":"2026-05-06T07:08:09.123Z"}},
+    {"id":"5-digits","input":{"time":"2026-05-06T07:08:09.12345Z"},"expect":{"value":"2026-05-06T07:08:09.123Z"}},
+    {"id":"6-digits","input":{"time":"2026-05-06T07:08:09.123456Z"},"expect":{"value":"2026-05-06T07:08:09.123Z"}},
+    {"id":"7-digits","input":{"time":"2026-05-06T07:08:09.1234567Z"},"expect":{"value":"2026-05-06T07:08:09.123Z"}},
+    {"id":"8-digits","input":{"time":"2026-05-06T07:08:09.12345678Z"},"expect":{"value":"2026-05-06T07:08:09.123Z"}},
+    {"id":"9-digits","input":{"time":"2026-05-06T07:08:09.123456789Z"},"expect":{"value":"2026-05-06T07:08:09.123Z"}},
+    {"id":"leading-zero-in-the-fraction","input":{"time":"2026-05-06T07:08:09.05Z"},"expect":{"value":"2026-05-06T07:08:09.050Z"}},
+    {"id":"leading-zeros-with-nine-digits","input":{"time":"2026-05-06T07:08:09.000000001Z"},"expect":{"value":"2026-05-06T07:08:09.000Z"}},
+    {"id":"trailing-zeros","input":{"time":"2026-05-06T07:08:09.120000000Z"},"expect":{"value":"2026-05-06T07:08:09.120Z"}},
+    {"id":"nines-are-not-rounded-up","input":{"time":"2026-12-31T23:59:59.999999999Z"},"expect":{"value":"2026-12-31T23:59:59.999Z"}},
+    {"id":"offset-zero","input":{"time":"2026-05-06T07:08:09.5+00:00"},"expect":{"value":"2026-05-06T07:08:09.500Z"}},
+    {"id":"offset-ahead","input":{"time":"2026-05-06T07:08:09.5+02:00"},"expect":{"value":"2026-05-06T05:08:09.500Z"}},
+    {"id":"offset-behind","input":{"time":"2026-05-06T07:08:09.5-05:00"},"expect":{"value":"2026-05-06T12:08:09.500Z"}},
+    {"id":"offset-with-minutes","input":{"time":"2026-05-06T07:08:09+05:30"},"expect":{"value":"2026-05-06T01:38:09.000Z"}},
+    {"id":"offset-over-midnight-back","input":{"time":"2026-01-01T00:30:00.25+01:00"},"expect":{"value":"2025-12-31T23:30:00.250Z"}},
+    {"id":"offset-over-midnight-forward","input":{"time":"2026-12-31T23:30:00-01:00"},"expect":{"value":"2027-01-01T00:30:00.000Z"}},
+    {"id":"offset-on-a-leap-day","input":{"time":"2028-03-01T01:00:00.123456+02:00"},"expect":{"value":"2028-02-29T23:00:00.123Z"}}
+  ]
+}

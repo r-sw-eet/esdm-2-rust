@@ -1,0 +1,17 @@
+{
+  "suite": "causation-id",
+  "function": "reaction.causation_id",
+  "description": "The id of one command of a reaction: <reactor>:<event id>:<index>.",
+  "cases": [
+    {"id":"policy","input":{"reactor":"policy_stock_first_copy_1","eventId":"41","index":0},"expect":{"value":"policy_stock_first_copy_1:41:0"}},
+    {"id":"second-command","input":{"reactor":"policy_stock_first_copy_1","eventId":"41","index":1},"expect":{"value":"policy_stock_first_copy_1:41:1"}},
+    {"id":"event-zero","input":{"reactor":"policy_stock_first_copy_1","eventId":"0","index":0},"expect":{"value":"policy_stock_first_copy_1:0:0"}},
+    {"id":"handler","input":{"reactor":"handler_send_welcome_mail_1","eventId":"41","index":0},"expect":{"value":"handler_send_welcome_mail_1:41:0"}},
+    {"id":"two-digit-index","input":{"reactor":"policy_stock_first_copy_1","eventId":"41","index":10},"expect":{"value":"policy_stock_first_copy_1:41:10"}},
+    {"id":"large-event-id","input":{"reactor":"policy_stock_first_copy_1","eventId":"9007199254740991","index":0},"expect":{"value":"policy_stock_first_copy_1:9007199254740991:0"}},
+    {"id":"past-2-53-stays-text","input":{"reactor":"policy_stock_first_copy_1","eventId":"9007199254740993","index":0},"expect":{"value":"policy_stock_first_copy_1:9007199254740993:0"}},
+    {"id":"uuid-event-id","input":{"reactor":"policy_a_1","eventId":"0192f0c1-2b3c-7d4e-8f5a-6b7c8d9e0f1a","index":2},"expect":{"value":"policy_a_1:0192f0c1-2b3c-7d4e-8f5a-6b7c8d9e0f1a:2"}},
+    {"id":"short-reactor","input":{"reactor":"p","eventId":"1","index":0},"expect":{"value":"p:1:0"}},
+    {"id":"leading-zero-kept","input":{"reactor":"policy_a_1","eventId":"007","index":0},"expect":{"value":"policy_a_1:007:0"}}
+  ]
+}

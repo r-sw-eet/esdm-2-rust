@@ -1,0 +1,324 @@
+{
+  "suite": "pm-step",
+  "function": "process.on_event and process.on_timer",
+  "description": "One pure step of a process manager: loan-watch of examples/library, trial-expiry of examples/0006. The k-th timer a step arms gets the arming id n<k>. The value is the new record with its whole outbox, or null when the trigger is ignored. Fields that are absent in section 7 stay absent.",
+  "cases": [
+    {"id":"start-creates-and-arms","input":{"manager":"loan-watch","record":null,"trigger":{"event":{"id":"1","type":"library.loan.loan-opened","position":1,"time":"2026-01-01T00:00:00.000Z","data":{"id":"l1","copyId":"c1","readerId":"r1","remindAt":"2099-01-01T00:00:00.000Z","dueAt":"2099-02-01T00:00:00.000Z"}}}},"expect":{"value":{"_id":"l1","state":{"id":"l1","copyId":"c1","readerId":"r1","reminder":"2099-01-01T00:00:00.000Z","deadline":"2099-02-01T00:00:00.000Z","heldFor":null,"returned":false},"position":1,"retired":false,"retiredAt":null,"timers":{"remind":{"armingId":"ab734086-3813-55fc-9f97-8c533640ad5e","due":"2099-01-01T00:00:00.000Z"}},"nextDue":"2099-01-01T00:00:00.000Z","outbox":[],"halted":null}}},
+    {"id":"start-at-position-zero","input":{"manager":"loan-watch","record":null,"trigger":{"event":{"id":"0","type":"library.loan.loan-opened","position":0,"time":"2026-01-01T00:00:00.000Z","data":{"id":"l1","copyId":"c1","readerId":"r1","remindAt":"2099-01-01T00:00:00.000Z","dueAt":"2099-02-01T00:00:00.000Z"}}}},"expect":{"value":{"_id":"l1","state":{"id":"l1","copyId":"c1","readerId":"r1","reminder":"2099-01-01T00:00:00.000Z","deadline":"2099-02-01T00:00:00.000Z","heldFor":null,"returned":false},"position":0,"retired":false,"retiredAt":null,"timers":{"remind":{"armingId":"c61a987d-be11-5710-b434-76c2d4c6d874","due":"2099-01-01T00:00:00.000Z"}},"nextDue":"2099-01-01T00:00:00.000Z","outbox":[],"halted":null}}},
+    {"id":"no-start-no-instance","input":{"manager":"loan-watch","record":null,"trigger":{"event":{"id":"1","type":"library.loan.loan-renewed","position":1,"time":"2026-01-01T00:00:00.000Z","data":{"id":"l1","remindAt":"2099-01-01T00:00:00.000Z","dueAt":"2099-02-01T00:00:00.000Z"}}}},"expect":{"value":null}},
+    {"id":"type-outside-the-feed","input":{"manager":"loan-watch","record":{"_id":"l1","state":{"id":"l1","copyId":"c1","readerId":"r1","reminder":"2099-01-01T00:00:00.000Z","deadline":"2099-02-01T00:00:00.000Z","heldFor":null,"returned":false},"position":5,"retired":false,"retiredAt":null,"timers":{"remind":{"armingId":"a1","due":"2099-01-01T00:00:00.000Z"}},"nextDue":"2099-01-01T00:00:00.000Z","outbox":[],"halted":null},"trigger":{"event":{"id":"6","type":"library.loan.loan-archived","position":6,"time":"2026-01-01T00:00:00.000Z","data":{"id":"l1"}}}},"expect":{"value":null}},
+    {"id":"same-position-again","input":{"manager":"loan-watch","record":{"_id":"l1","state":{"id":"l1","copyId":"c1","readerId":"r1","reminder":"2099-01-01T00:00:00.000Z","deadline":"2099-02-01T00:00:00.000Z","heldFor":null,"returned":false},"position":5,"retired":false,"retiredAt":null,"timers":{"remind":{"armingId":"a1","due":"2099-01-01T00:00:00.000Z"}},"nextDue":"2099-01-01T00:00:00.000Z","outbox":[],"halted":null},"trigger":{"event":{"id":"5","type":"library.loan.loan-renewed","position":5,"time":"2026-01-01T00:00:00.000Z","data":{"id":"l1","remindAt":"2099-01-01T00:00:00.000Z","dueAt":"2099-02-01T00:00:00.000Z"}}}},"expect":{"value":null}},
+    {"id":"older-position","input":{"manager":"loan-watch","record":{"_id":"l1","state":{"id":"l1","copyId":"c1","readerId":"r1","reminder":"2099-01-01T00:00:00.000Z","deadline":"2099-02-01T00:00:00.000Z","heldFor":null,"returned":false},"position":5,"retired":false,"retiredAt":null,"timers":{"remind":{"armingId":"a1","due":"2099-01-01T00:00:00.000Z"}},"nextDue":"2099-01-01T00:00:00.000Z","outbox":[],"halted":null},"trigger":{"event":{"id":"4","type":"library.loan.loan-renewed","position":4,"time":"2026-01-01T00:00:00.000Z","data":{"id":"l1","remindAt":"2099-01-01T00:00:00.000Z","dueAt":"2099-02-01T00:00:00.000Z"}}}},"expect":{"value":null}},
+    {"id":"renewal-re-arms","input":{"manager":"loan-watch","record":{"_id":"l1","state":{"id":"l1","copyId":"c1","readerId":"r1","reminder":"2099-01-01T00:00:00.000Z","deadline":"2099-02-01T00:00:00.000Z","heldFor":null,"returned":false},"position":5,"retired":false,"retiredAt":null,"timers":{"remind":{"armingId":"a1","due":"2099-01-01T00:00:00.000Z"},"overdue":{"armingId":"a2","due":"2099-02-01T00:00:00.000Z"}},"nextDue":"2099-01-01T00:00:00.000Z","outbox":[],"halted":null},"trigger":{"event":{"id":"6","type":"library.loan.loan-renewed","position":6,"time":"2026-01-01T00:00:00.000Z","data":{"id":"l1","remindAt":"2099-03-01T00:00:00.000Z","dueAt":"2099-04-01T00:00:00.000Z"}}}},"expect":{"value":{"_id":"l1","state":{"id":"l1","copyId":"c1","readerId":"r1","reminder":"2099-03-01T00:00:00.000Z","deadline":"2099-04-01T00:00:00.000Z","heldFor":null,"returned":false},"position":6,"retired":false,"retiredAt":null,"timers":{"remind":{"armingId":"2b22b50a-0012-5f8c-ba6a-53d64bf0e3ae","due":"2099-03-01T00:00:00.000Z"}},"nextDue":"2099-03-01T00:00:00.000Z","outbox":[],"halted":null}}},
+    {"id":"set-without-a-timer","input":{"manager":"loan-watch","record":{"_id":"l1","state":{"id":"l1","copyId":"c1","readerId":"r1","reminder":"2099-01-01T00:00:00.000Z","deadline":"2099-02-01T00:00:00.000Z","heldFor":null,"returned":false},"position":5,"retired":false,"retiredAt":null,"timers":{"remind":{"armingId":"a1","due":"2099-01-01T00:00:00.000Z"}},"nextDue":"2099-01-01T00:00:00.000Z","outbox":[],"halted":null},"trigger":{"event":{"id":"6","type":"library.loan.hold-placed","position":6,"time":"2026-01-01T00:00:00.000Z","data":{"id":"l1","heldFor":"r2"}}}},"expect":{"value":{"_id":"l1","state":{"id":"l1","copyId":"c1","readerId":"r1","reminder":"2099-01-01T00:00:00.000Z","deadline":"2099-02-01T00:00:00.000Z","heldFor":"r2","returned":false},"position":6,"retired":false,"retiredAt":null,"timers":{"remind":{"armingId":"a1","due":"2099-01-01T00:00:00.000Z"}},"nextDue":"2099-01-01T00:00:00.000Z","outbox":[],"halted":null}}},
+    {"id":"start-type-on-a-live-instance","input":{"manager":"loan-watch","record":{"_id":"l1","state":{"id":"l1","copyId":"c1","readerId":"r1","reminder":"2099-01-01T00:00:00.000Z","deadline":"2099-02-01T00:00:00.000Z","heldFor":null,"returned":false},"position":5,"retired":false,"retiredAt":null,"timers":{"remind":{"armingId":"a1","due":"2099-01-01T00:00:00.000Z"}},"nextDue":"2099-01-01T00:00:00.000Z","outbox":[],"halted":null},"trigger":{"event":{"id":"6","type":"library.loan.loan-opened","position":6,"time":"2026-01-01T00:00:00.000Z","data":{"id":"l1","copyId":"c1","readerId":"r1","remindAt":"2099-01-01T00:00:00.000Z","dueAt":"2099-02-01T00:00:00.000Z"}}}},"expect":{"value":{"_id":"l1","state":{"id":"l1","copyId":"c1","readerId":"r1","reminder":"2099-01-01T00:00:00.000Z","deadline":"2099-02-01T00:00:00.000Z","heldFor":null,"returned":false},"position":6,"retired":false,"retiredAt":null,"timers":{"remind":{"armingId":"2b22b50a-0012-5f8c-ba6a-53d64bf0e3ae","due":"2099-01-01T00:00:00.000Z"}},"nextDue":"2099-01-01T00:00:00.000Z","outbox":[],"halted":null}}},
+    {"id":"null-due-arms-nothing","input":{"manager":"loan-watch","record":{"_id":"l1","state":{"id":"l1","copyId":"c1","readerId":"r1","reminder":"2099-01-01T00:00:00.000Z","deadline":null,"heldFor":null,"returned":false},"position":5,"retired":false,"retiredAt":null,"timers":{},"nextDue":null,"outbox":[],"halted":null},"trigger":{"event":{"id":"6","type":"library.loan.borrower-reminded","position":6,"time":"2026-01-01T00:00:00.000Z","data":{"id":"l1"}}}},"expect":{"value":{"_id":"l1","state":{"id":"l1","copyId":"c1","readerId":"r1","reminder":"2099-01-01T00:00:00.000Z","deadline":null,"heldFor":null,"returned":false},"position":6,"retired":false,"retiredAt":null,"timers":{},"nextDue":null,"outbox":[],"halted":null}}},
+    {"id":"return-shelves-and-retires","input":{"manager":"loan-watch","record":{"_id":"l1","state":{"id":"l1","copyId":"c1","readerId":"r1","reminder":"2099-01-01T00:00:00.000Z","deadline":"2099-02-01T00:00:00.000Z","heldFor":null,"returned":false},"position":5,"retired":false,"retiredAt":null,"timers":{"remind":{"armingId":"a1","due":"2099-01-01T00:00:00.000Z"}},"nextDue":"2099-01-01T00:00:00.000Z","outbox":[],"halted":null},"trigger":{"event":{"id":"6","type":"library.loan.loan-returned","position":6,"time":"2026-01-01T00:00:00.000Z","data":{"id":"l1"}}}},"expect":{"value":{"_id":"l1","state":{"id":"l1","copyId":"c1","readerId":"r1","reminder":"2099-01-01T00:00:00.000Z","deadline":"2099-02-01T00:00:00.000Z","heldFor":null,"returned":true},"position":6,"retired":true,"retiredAt":6,"timers":{},"nextDue":null,"outbox":[{"id":"loan-watch:l1:6:1","command":"shelve-copy","type":"library.copy.shelve-copy","data":{"id":"c1"}}],"halted":null}}},
+    {"id":"return-holds-and-retires","input":{"manager":"loan-watch","record":{"_id":"l1","state":{"id":"l1","copyId":"c1","readerId":"r1","reminder":"2099-01-01T00:00:00.000Z","deadline":"2099-02-01T00:00:00.000Z","heldFor":"r2","returned":false},"position":5,"retired":false,"retiredAt":null,"timers":{"remind":{"armingId":"a1","due":"2099-01-01T00:00:00.000Z"}},"nextDue":"2099-01-01T00:00:00.000Z","outbox":[],"halted":null},"trigger":{"event":{"id":"6","type":"library.loan.loan-returned","position":6,"time":"2026-01-01T00:00:00.000Z","data":{"id":"l1"}}}},"expect":{"value":{"_id":"l1","state":{"id":"l1","copyId":"c1","readerId":"r1","reminder":"2099-01-01T00:00:00.000Z","deadline":"2099-02-01T00:00:00.000Z","heldFor":"r2","returned":true},"position":6,"retired":true,"retiredAt":6,"timers":{},"nextDue":null,"outbox":[{"id":"loan-watch:l1:6:0","command":"hold-copy","type":"library.copy.hold-copy","data":{"id":"c1","heldFor":"r2"}}],"halted":null}}},
+    {"id":"command-is-appended","input":{"manager":"loan-watch","record":{"_id":"l1","state":{"id":"l1","copyId":"c1","readerId":"r1","reminder":"2099-01-01T00:00:00.000Z","deadline":"2099-02-01T00:00:00.000Z","heldFor":null,"returned":false},"position":5,"retired":false,"retiredAt":null,"timers":{"remind":{"armingId":"a1","due":"2099-01-01T00:00:00.000Z"}},"nextDue":"2099-01-01T00:00:00.000Z","outbox":[{"id":"loan-watch:l1:3:0","command":"remind-borrower","type":"library.loan.remind-borrower","data":{"id":"l1"}}],"halted":null},"trigger":{"event":{"id":"6","type":"library.loan.loan-overdue","position":6,"time":"2026-01-01T00:00:00.000Z","data":{"id":"l1"}}}},"expect":{"value":{"_id":"l1","state":{"id":"l1","copyId":"c1","readerId":"r1","reminder":"2099-01-01T00:00:00.000Z","deadline":"2099-02-01T00:00:00.000Z","heldFor":null,"returned":false},"position":6,"retired":false,"retiredAt":null,"timers":{"remind":{"armingId":"a1","due":"2099-01-01T00:00:00.000Z"}},"nextDue":"2099-01-01T00:00:00.000Z","outbox":[{"id":"loan-watch:l1:3:0","command":"remind-borrower","type":"library.loan.remind-borrower","data":{"id":"l1"}},{"id":"loan-watch:l1:6:0","command":"charge-fine","type":"library.fine.charge-fine","data":{"readerId":"r1","loanId":"l1","amount":200}}],"halted":null}}},
+    {"id":"timer-fires","input":{"manager":"loan-watch","record":{"_id":"l1","state":{"id":"l1","copyId":"c1","readerId":"r1","reminder":"2099-01-01T00:00:00.000Z","deadline":"2099-02-01T00:00:00.000Z","heldFor":null,"returned":false},"position":5,"retired":false,"retiredAt":null,"timers":{"remind":{"armingId":"a1","due":"2099-01-01T00:00:00.000Z"}},"nextDue":"2099-01-01T00:00:00.000Z","outbox":[],"halted":null},"trigger":{"timer":"remind","armingId":"a1"}},"expect":{"value":{"_id":"l1","state":{"id":"l1","copyId":"c1","readerId":"r1","reminder":"2099-01-01T00:00:00.000Z","deadline":"2099-02-01T00:00:00.000Z","heldFor":null,"returned":false},"position":5,"retired":false,"retiredAt":null,"timers":{},"nextDue":null,"outbox":[{"id":"loan-watch:l1:a1:0","command":"remind-borrower","type":"library.loan.remind-borrower","data":{"id":"l1"}}],"halted":null}}},
+    {"id":"timer-of-another-arming","input":{"manager":"loan-watch","record":{"_id":"l1","state":{"id":"l1","copyId":"c1","readerId":"r1","reminder":"2099-01-01T00:00:00.000Z","deadline":"2099-02-01T00:00:00.000Z","heldFor":null,"returned":false},"position":5,"retired":false,"retiredAt":null,"timers":{"remind":{"armingId":"a1","due":"2099-01-01T00:00:00.000Z"}},"nextDue":"2099-01-01T00:00:00.000Z","outbox":[],"halted":null},"trigger":{"timer":"remind","armingId":"a0"}},"expect":{"value":null}},
+    {"id":"timer-not-armed","input":{"manager":"loan-watch","record":{"_id":"l1","state":{"id":"l1","copyId":"c1","readerId":"r1","reminder":"2099-01-01T00:00:00.000Z","deadline":"2099-02-01T00:00:00.000Z","heldFor":null,"returned":false},"position":5,"retired":false,"retiredAt":null,"timers":{"remind":{"armingId":"a1","due":"2099-01-01T00:00:00.000Z"}},"nextDue":"2099-01-01T00:00:00.000Z","outbox":[],"halted":null},"trigger":{"timer":"overdue","armingId":"a1"}},"expect":{"value":null}},
+    {"id":"timer-without-a-record","input":{"manager":"loan-watch","record":null,"trigger":{"timer":"remind","armingId":"a1"}},"expect":{"value":null}},
+    {"id":"timer-keeps-the-others","input":{"manager":"loan-watch","record":{"_id":"l1","state":{"id":"l1","copyId":"c1","readerId":"r1","reminder":"2099-01-01T00:00:00.000Z","deadline":"2099-02-01T00:00:00.000Z","heldFor":null,"returned":false},"position":5,"retired":false,"retiredAt":null,"timers":{"remind":{"armingId":"a1","due":"2099-01-01T00:00:00.000Z"},"overdue":{"armingId":"a2","due":"2099-02-01T00:00:00.000Z"}},"nextDue":"2099-01-01T00:00:00.000Z","outbox":[],"halted":null},"trigger":{"timer":"remind","armingId":"a1"}},"expect":{"value":{"_id":"l1","state":{"id":"l1","copyId":"c1","readerId":"r1","reminder":"2099-01-01T00:00:00.000Z","deadline":"2099-02-01T00:00:00.000Z","heldFor":null,"returned":false},"position":5,"retired":false,"retiredAt":null,"timers":{"overdue":{"armingId":"a2","due":"2099-02-01T00:00:00.000Z"}},"nextDue":"2099-02-01T00:00:00.000Z","outbox":[{"id":"loan-watch:l1:a1:0","command":"remind-borrower","type":"library.loan.remind-borrower","data":{"id":"l1"}}],"halted":null}}},
+    {"id":"timer-on-a-retired-instance","input":{"manager":"loan-watch","record":{"_id":"l1","state":{"id":"l1","copyId":"c1","readerId":"r1","reminder":"2099-01-01T00:00:00.000Z","deadline":"2099-02-01T00:00:00.000Z","heldFor":null,"returned":false},"position":9,"retired":true,"retiredAt":9,"timers":{"remind":{"armingId":"a1","due":"2099-01-01T00:00:00.000Z"}},"nextDue":null,"outbox":[],"halted":null},"trigger":{"timer":"remind","armingId":"a1"}},"expect":{"value":null}},
+    {"id":"retired-ignores-others","input":{"manager":"loan-watch","record":{"_id":"l1","state":{"id":"l1","copyId":"c1","readerId":"r1","reminder":"2099-01-01T00:00:00.000Z","deadline":"2099-02-01T00:00:00.000Z","heldFor":null,"returned":false},"position":9,"retired":true,"retiredAt":9,"timers":{},"nextDue":null,"outbox":[],"halted":null},"trigger":{"event":{"id":"10","type":"library.loan.hold-placed","position":10,"time":"2026-01-01T00:00:00.000Z","data":{"id":"l1","heldFor":"r2"}}}},"expect":{"value":null}},
+    {"id":"retired-ignores-its-old-start","input":{"manager":"loan-watch","record":{"_id":"l1","state":{"id":"l1","copyId":"c1","readerId":"r1","reminder":"2099-01-01T00:00:00.000Z","deadline":"2099-02-01T00:00:00.000Z","heldFor":null,"returned":false},"position":9,"retired":true,"retiredAt":9,"timers":{},"nextDue":null,"outbox":[],"halted":null},"trigger":{"event":{"id":"1","type":"library.loan.loan-opened","position":1,"time":"2026-01-01T00:00:00.000Z","data":{"id":"l1","copyId":"c1","readerId":"r1","remindAt":"2099-01-01T00:00:00.000Z","dueAt":"2099-02-01T00:00:00.000Z"}}}},"expect":{"value":null}},
+    {"id":"retired-starts-again","input":{"manager":"loan-watch","record":{"_id":"l1","state":{"id":"l1","copyId":"c1","readerId":"r1","reminder":"2099-01-01T00:00:00.000Z","deadline":"2099-02-01T00:00:00.000Z","heldFor":null,"returned":false},"position":9,"retired":true,"retiredAt":9,"timers":{},"nextDue":null,"outbox":[],"halted":null},"trigger":{"event":{"id":"10","type":"library.loan.loan-opened","position":10,"time":"2026-01-01T00:00:00.000Z","data":{"id":"l1","copyId":"c1","readerId":"r1","remindAt":"2099-01-01T00:00:00.000Z","dueAt":"2099-02-01T00:00:00.000Z"}}}},"expect":{"value":{"_id":"l1","state":{"id":"l1","copyId":"c1","readerId":"r1","reminder":"2099-01-01T00:00:00.000Z","deadline":"2099-02-01T00:00:00.000Z","heldFor":null,"returned":false},"position":10,"retired":false,"retiredAt":null,"timers":{"remind":{"armingId":"c99e02f0-6527-5bd4-907b-498ec0aec4c4","due":"2099-01-01T00:00:00.000Z"}},"nextDue":"2099-01-01T00:00:00.000Z","outbox":[],"halted":null}}},
+    {"id":"after-counts-from-the-event-time","input":{"manager":"trial-expiry","record":null,"trigger":{"event":{"id":"1","type":"trials.account.trial-started","position":1,"time":"2026-01-01T00:00:00.000Z","data":{"id":"a1","paid":true}}}},"expect":{"value":{"_id":"a1","state":{"id":"a1","paid":true,"outcome":null},"position":1,"retired":false,"retiredAt":null,"timers":{"trial-end":{"armingId":"4a2d9605-7c62-54b6-95eb-1280b6f593ce","due":"2026-01-01T00:00:03.000Z"}},"nextDue":"2026-01-01T00:00:03.000Z","outbox":[],"halted":null}}},
+    {"id":"starts-and-retires-in-one-step","input":{"manager":"trial-expiry","record":null,"trigger":{"event":{"id":"1","type":"trials.account.trial-started","position":1,"time":"2026-01-01T00:00:00.000Z","data":{"id":"a1","paid":false}}}},"expect":{"value":{"_id":"a1","state":{"id":"a1","paid":false,"outcome":null},"position":1,"retired":true,"retiredAt":1,"timers":{},"nextDue":null,"outbox":[],"halted":null}}},
+    {"id":"end-cancels-the-timer","input":{"manager":"trial-expiry","record":{"_id":"a1","state":{"id":"a1","paid":true,"outcome":null},"position":5,"retired":false,"retiredAt":null,"timers":{"trial-end":{"armingId":"a1","due":"2026-01-01T00:00:03.000Z"}},"nextDue":"2026-01-01T00:00:03.000Z","outbox":[],"halted":null},"trigger":{"event":{"id":"6","type":"trials.account.subscribed","position":6,"time":"2026-01-01T00:00:00.000Z","data":{"id":"a1"}}}},"expect":{"value":{"_id":"a1","state":{"id":"a1","paid":true,"outcome":"subscribed"},"position":6,"retired":true,"retiredAt":6,"timers":{},"nextDue":null,"outbox":[],"halted":null}}},
+    {"id":"timer-sends-and-retires","input":{"manager":"trial-expiry","record":{"_id":"a1","state":{"id":"a1","paid":true,"outcome":null},"position":5,"retired":false,"retiredAt":null,"timers":{"trial-end":{"armingId":"a1","due":"2026-01-01T00:00:03.000Z"}},"nextDue":"2026-01-01T00:00:03.000Z","outbox":[],"halted":null},"trigger":{"timer":"trial-end","armingId":"a1"}},"expect":{"value":{"_id":"a1","state":{"id":"a1","paid":true,"outcome":"expired"},"position":5,"retired":true,"retiredAt":5,"timers":{},"nextDue":null,"outbox":[{"id":"trial-expiry:a1:a1:0","command":"move-to-free-plan","type":"trials.account.move-to-free-plan","data":{"id":"a1"}}],"halted":null}}},
+    {"id":"null-due-cancels-the-old-arming","input":{"manager":"loan-watch","record":{"_id":"l1","state":{"id":"l1","copyId":"c1","readerId":"r1","reminder":"2099-01-01T00:00:00.000Z","deadline":"2099-02-01T00:00:00.000Z","heldFor":null,"returned":false},"position":1,"retired":false,"retiredAt":null,"timers":{"remind":{"armingId":"a1","due":"2099-01-01T00:00:00.000Z"}},"nextDue":"2099-01-01T00:00:00.000Z","outbox":[],"halted":null},"trigger":{"event":{"id":"2","type":"library.loan.loan-renewed","position":2,"time":"2026-01-01T00:00:00.000Z","data":{"id":"l1","remindAt":null,"dueAt":"2099-03-01T00:00:00.000Z"}}}},"expect":{"value":{"_id":"l1","state":{"id":"l1","copyId":"c1","readerId":"r1","reminder":null,"deadline":"2099-03-01T00:00:00.000Z","heldFor":null,"returned":false},"position":2,"retired":false,"retiredAt":null,"timers":{},"nextDue":null,"outbox":[],"halted":null}}},
+    {"id":"null-due-keeps-the-other-timer","input":{"manager":"loan-watch","record":{"_id":"l1","state":{"id":"l1","copyId":"c1","readerId":"r1","reminder":"2099-01-01T00:00:00.000Z","deadline":null,"heldFor":null,"returned":false},"position":1,"retired":false,"retiredAt":null,"timers":{"remind":{"armingId":"a1","due":"2099-01-01T00:00:00.000Z"},"overdue":{"armingId":"a2","due":"2099-02-01T00:00:00.000Z"}},"nextDue":"2099-01-01T00:00:00.000Z","outbox":[],"halted":null},"trigger":{"event":{"id":"2","type":"library.loan.borrower-reminded","position":2,"time":"2026-01-01T00:00:00.000Z","data":{"id":"l1"}}}},"expect":{"value":{"_id":"l1","state":{"id":"l1","copyId":"c1","readerId":"r1","reminder":"2099-01-01T00:00:00.000Z","deadline":null,"heldFor":null,"returned":false},"position":2,"retired":false,"retiredAt":null,"timers":{"remind":{"armingId":"a1","due":"2099-01-01T00:00:00.000Z"}},"nextDue":"2099-01-01T00:00:00.000Z","outbox":[],"halted":null}}},
+    {"id":"timer-at-with-an-offset","input":{"manager":"loan-watch","record":null,"trigger":{"event":{"id":"1","type":"library.loan.loan-opened","position":1,"time":"2026-01-01T00:00:00.000Z","data":{"id":"l1","copyId":"c1","readerId":"r1","remindAt":"2099-01-01T00:30:00.1239+02:00","dueAt":"2099-02-01T00:00:00.000Z"}}}},"expect":{"value":{"_id":"l1","state":{"id":"l1","copyId":"c1","readerId":"r1","reminder":"2099-01-01T00:30:00.1239+02:00","deadline":"2099-02-01T00:00:00.000Z","heldFor":null,"returned":false},"position":1,"retired":false,"retiredAt":null,"timers":{"remind":{"armingId":"ab734086-3813-55fc-9f97-8c533640ad5e","due":"2098-12-31T22:30:00.123Z"}},"nextDue":"2098-12-31T22:30:00.123Z","outbox":[],"halted":null}}},
+    {"id":"timer-at-a-day-is-its-midnight","input":{"manager":"loan-watch","record":null,"trigger":{"event":{"id":"1","type":"library.loan.loan-opened","position":1,"time":"2026-01-01T00:00:00.000Z","data":{"id":"l1","copyId":"c1","readerId":"r1","remindAt":"2099-01-01","dueAt":"2099-02-01T00:00:00.000Z"}}}},"expect":{"value":{"_id":"l1","state":{"id":"l1","copyId":"c1","readerId":"r1","reminder":"2099-01-01","deadline":"2099-02-01T00:00:00.000Z","heldFor":null,"returned":false},"position":1,"retired":false,"retiredAt":null,"timers":{"remind":{"armingId":"ab734086-3813-55fc-9f97-8c533640ad5e","due":"2099-01-01T00:00:00.000Z"}},"nextDue":"2099-01-01T00:00:00.000Z","outbox":[],"halted":null}}},
+    {"id":"timer-at-a-text-that-is-no-date-time","input":{"manager":"loan-watch","record":null,"trigger":{"event":{"id":"1","type":"library.loan.loan-opened","position":1,"time":"2026-01-01T00:00:00.000Z","data":{"id":"l1","copyId":"c1","readerId":"r1","remindAt":"soon","dueAt":"2099-02-01T00:00:00.000Z"}}}},"expect":{"value":{"_id":"l1","state":{"id":"l1","copyId":"c1","readerId":"r1","reminder":"soon","deadline":"2099-02-01T00:00:00.000Z","heldFor":null,"returned":false},"position":1,"retired":false,"retiredAt":null,"timers":{},"nextDue":null,"outbox":[],"halted":null}}},
+    {"id":"timer-at-without-a-zone","input":{"manager":"loan-watch","record":null,"trigger":{"event":{"id":"1","type":"library.loan.loan-opened","position":1,"time":"2026-01-01T00:00:00.000Z","data":{"id":"l1","copyId":"c1","readerId":"r1","remindAt":"2099-01-01T00:00:00","dueAt":"2099-02-01T00:00:00.000Z"}}}},"expect":{"value":{"_id":"l1","state":{"id":"l1","copyId":"c1","readerId":"r1","reminder":"2099-01-01T00:00:00","deadline":"2099-02-01T00:00:00.000Z","heldFor":null,"returned":false},"position":1,"retired":false,"retiredAt":null,"timers":{},"nextDue":null,"outbox":[],"halted":null}}},
+    {"id":"timer-at-a-day-that-does-not-exist","input":{"manager":"loan-watch","record":null,"trigger":{"event":{"id":"1","type":"library.loan.loan-opened","position":1,"time":"2026-01-01T00:00:00.000Z","data":{"id":"l1","copyId":"c1","readerId":"r1","remindAt":"2099-02-30T00:00:00Z","dueAt":"2099-02-01T00:00:00.000Z"}}}},"expect":{"value":{"_id":"l1","state":{"id":"l1","copyId":"c1","readerId":"r1","reminder":"2099-02-30T00:00:00Z","deadline":"2099-02-01T00:00:00.000Z","heldFor":null,"returned":false},"position":1,"retired":false,"retiredAt":null,"timers":{},"nextDue":null,"outbox":[],"halted":null}}},
+    {
+      "id": "never-started-ignores-others",
+      "input": {
+        "manager": "loan-watch",
+        "record": {
+          "_id": "l1",
+          "state": {
+            "id": "l1",
+            "copyId": null,
+            "readerId": null,
+            "reminder": null,
+            "deadline": null,
+            "heldFor": null,
+            "returned": false
+          },
+          "position": -1,
+          "retired": false,
+          "retiredAt": null,
+          "timers": {},
+          "nextDue": null,
+          "outbox": [],
+          "halted": null
+        },
+        "trigger": {
+          "event": {
+            "id": "2",
+            "type": "library.loan.loan-renewed",
+            "position": 2,
+            "time": "2026-01-01T00:00:00.000Z",
+            "data": {
+              "id": "l1",
+              "remindAt": "2099-01-01T00:00:00.000Z",
+              "dueAt": "2099-02-01T00:00:00.000Z"
+            }
+          }
+        }
+      },
+      "expect": {
+        "value": null
+      }
+    },
+    {
+      "id": "never-started-starts",
+      "input": {
+        "manager": "loan-watch",
+        "record": {
+          "_id": "l1",
+          "state": {
+            "id": "l1",
+            "copyId": null,
+            "readerId": null,
+            "reminder": null,
+            "deadline": null,
+            "heldFor": null,
+            "returned": false
+          },
+          "position": -1,
+          "retired": false,
+          "retiredAt": null,
+          "timers": {},
+          "nextDue": null,
+          "outbox": [],
+          "halted": null
+        },
+        "trigger": {
+          "event": {
+            "id": "3",
+            "type": "library.loan.loan-opened",
+            "position": 3,
+            "time": "2026-01-01T00:00:00.000Z",
+            "data": {
+              "id": "l1",
+              "copyId": "c1",
+              "readerId": "r1",
+              "remindAt": "2099-01-01T00:00:00.000Z",
+              "dueAt": "2099-02-01T00:00:00.000Z"
+            }
+          }
+        }
+      },
+      "expect": {
+        "value": {
+          "_id": "l1",
+          "state": {
+            "id": "l1",
+            "copyId": "c1",
+            "readerId": "r1",
+            "reminder": "2099-01-01T00:00:00.000Z",
+            "deadline": "2099-02-01T00:00:00.000Z",
+            "heldFor": null,
+            "returned": false
+          },
+          "position": 3,
+          "retired": false,
+          "retiredAt": null,
+          "timers": {
+            "remind": {
+              "armingId": "c06e3e4b-d1bc-5cb1-8a57-38d613c18ba2",
+              "due": "2099-01-01T00:00:00.000Z"
+            }
+          },
+          "nextDue": "2099-01-01T00:00:00.000Z",
+          "outbox": [],
+          "halted": null
+        }
+      }
+    },
+    {
+      "id": "older-record-without-a-position-is-live",
+      "input": {
+        "manager": "loan-watch",
+        "record": {
+          "_id": "l1",
+          "state": {
+            "id": "l1"
+          }
+        },
+        "trigger": {
+          "event": {
+            "id": "2",
+            "type": "library.loan.loan-renewed",
+            "position": 2,
+            "time": "2026-01-01T00:00:00.000Z",
+            "data": {
+              "id": "l1",
+              "remindAt": "2099-01-01T00:00:00.000Z",
+              "dueAt": "2099-02-01T00:00:00.000Z"
+            }
+          }
+        }
+      },
+      "expect": {
+        "value": {
+          "_id": "l1",
+          "state": {
+            "id": "l1",
+            "copyId": null,
+            "readerId": null,
+            "reminder": "2099-01-01T00:00:00.000Z",
+            "deadline": "2099-02-01T00:00:00.000Z",
+            "heldFor": null,
+            "returned": false
+          },
+          "position": 2,
+          "retired": false,
+          "retiredAt": null,
+          "timers": {
+            "remind": {
+              "armingId": "af0028d9-e17a-5c58-9daf-63e2804e4f45",
+              "due": "2099-01-01T00:00:00.000Z"
+            }
+          },
+          "nextDue": "2099-01-01T00:00:00.000Z",
+          "outbox": [],
+          "halted": null
+        }
+      }
+    },
+    {
+      "id": "older-record-with-a-null-position-is-live",
+      "input": {
+        "manager": "loan-watch",
+        "record": {
+          "_id": "l1",
+          "state": {
+            "id": "l1"
+          },
+          "position": null
+        },
+        "trigger": {
+          "event": {
+            "id": "2",
+            "type": "library.loan.loan-renewed",
+            "position": 2,
+            "time": "2026-01-01T00:00:00.000Z",
+            "data": {
+              "id": "l1",
+              "remindAt": "2099-01-01T00:00:00.000Z",
+              "dueAt": "2099-02-01T00:00:00.000Z"
+            }
+          }
+        }
+      },
+      "expect": {
+        "value": {
+          "_id": "l1",
+          "state": {
+            "id": "l1",
+            "copyId": null,
+            "readerId": null,
+            "reminder": "2099-01-01T00:00:00.000Z",
+            "deadline": "2099-02-01T00:00:00.000Z",
+            "heldFor": null,
+            "returned": false
+          },
+          "position": 2,
+          "retired": false,
+          "retiredAt": null,
+          "timers": {
+            "remind": {
+              "armingId": "af0028d9-e17a-5c58-9daf-63e2804e4f45",
+              "due": "2099-01-01T00:00:00.000Z"
+            }
+          },
+          "nextDue": "2099-01-01T00:00:00.000Z",
+          "outbox": [],
+          "halted": null
+        }
+      }
+    },
+    {
+      "id": "correlation-field-absent",
+      "input": {
+        "manager": "loan-watch",
+        "record": null,
+        "trigger": {
+          "event": {
+            "id": "1",
+            "type": "library.loan.loan-opened",
+            "position": 1,
+            "time": "2026-01-01T00:00:00.000Z",
+            "data": {
+              "copyId": "c1",
+              "readerId": "r1",
+              "remindAt": "2099-01-01T00:00:00.000Z",
+              "dueAt": "2099-02-01T00:00:00.000Z"
+            }
+          }
+        }
+      },
+      "expect": {
+        "value": null
+      }
+    },
+    {
+      "id": "correlation-field-null",
+      "input": {
+        "manager": "loan-watch",
+        "record": null,
+        "trigger": {
+          "event": {
+            "id": "1",
+            "type": "library.loan.loan-opened",
+            "position": 1,
+            "time": "2026-01-01T00:00:00.000Z",
+            "data": {
+              "id": null,
+              "copyId": "c1",
+              "readerId": "r1",
+              "remindAt": "2099-01-01T00:00:00.000Z",
+              "dueAt": "2099-02-01T00:00:00.000Z"
+            }
+          }
+        }
+      },
+      "expect": {
+        "value": null
+      }
+    },
+    {
+      "id": "correlation-field-empty",
+      "input": {
+        "manager": "loan-watch",
+        "record": null,
+        "trigger": {
+          "event": {
+            "id": "1",
+            "type": "library.loan.loan-opened",
+            "position": 1,
+            "time": "2026-01-01T00:00:00.000Z",
+            "data": {
+              "id": "",
+              "copyId": "c1",
+              "readerId": "r1",
+              "remindAt": "2099-01-01T00:00:00.000Z",
+              "dueAt": "2099-02-01T00:00:00.000Z"
+            }
+          }
+        }
+      },
+      "expect": {
+        "value": null
+      }
+    }
+  ]
+}

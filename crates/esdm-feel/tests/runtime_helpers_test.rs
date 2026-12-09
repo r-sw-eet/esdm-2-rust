@@ -103,13 +103,13 @@ fn arithmetic_is_real_valued_and_a_zero_divisor_is_null() {
 #[test]
 fn collection_helpers() {
     assert_eq!(rt::count(&json!(["a", "b"])), json!(2));
-    assert_eq!(rt::count(&Value::Null), json!(0));
+    assert_eq!(rt::count(&Value::Null), Value::Null);
     assert_eq!(rt::sum(&json!([1, 2.5])), json!(3.5));
     assert_eq!(rt::sum(&json!([])), json!(0));
     assert_eq!(rt::sum(&json!([1, "x"])), Value::Null);
-    assert_eq!(rt::every(&json!([]), |_| false), Value::Bool(true));
-    assert_eq!(rt::some(&json!([]), |_| true), Value::Bool(false));
-    assert_eq!(rt::every(&Value::Null, |_| true), Value::Null);
+    assert_eq!(rt::every(&json!([]), |_| json!(false)), Value::Bool(true));
+    assert_eq!(rt::some(&json!([]), |_| json!(true)), Value::Bool(false));
+    assert_eq!(rt::every(&Value::Null, |_| json!(true)), Value::Null);
     assert_eq!(
         rt::is_in(&Value::from(2), &[Value::from(1), Value::from(2.0)]),
         Value::Bool(true)

@@ -1,0 +1,347 @@
+apiVersion: schema.esdm.io/core/v1
+kind: aggregate
+name: reader
+scope:
+  domain: library
+  boundedContext: members
+identifiedBy:
+  source: state
+  field: id
+state:
+  type: object
+  properties:
+    id: { type: string }
+    name: { type: string, default: '' }
+    email: { type: string, default: '' }
+    cardNumber: { type: string, default: '' }
+    validUntil: { type: string, format: date, default: '' }
+    reason: { type: string, default: '' }
+  required: [id, name, email, cardNumber, validUntil, reason]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: reader-registered
+scope:
+  domain: library
+  boundedContext: members
+  aggregate: reader
+data:
+  type: object
+  properties:
+    id: { type: string }
+    name: { type: string }
+    email: { type: string }
+    status: { type: string, default: registered }
+  required: [id, name, email, status]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: card-issued
+scope:
+  domain: library
+  boundedContext: members
+  aggregate: reader
+data:
+  type: object
+  properties:
+    id: { type: string }
+    cardNumber: { type: string }
+    validUntil: { type: string, format: date }
+    status: { type: string, default: active }
+  required: [id, cardNumber, validUntil, status]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: reader-blocked
+scope:
+  domain: library
+  boundedContext: members
+  aggregate: reader
+data:
+  type: object
+  properties:
+    id: { type: string }
+    reason: { type: string }
+    status: { type: string, default: blocked }
+  required: [id, reason, status]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: reader-unblocked
+scope:
+  domain: library
+  boundedContext: members
+  aggregate: reader
+data:
+  type: object
+  properties:
+    id: { type: string }
+    status: { type: string, default: active }
+  required: [id, status]
+---
+# The address travels with the closing, so the boundary one-card-per-email can free it.
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: account-closed
+scope:
+  domain: library
+  boundedContext: members
+  aggregate: reader
+data:
+  type: object
+  properties:
+    id: { type: string }
+    email: { type: string }
+    status: { type: string, default: closed }
+  required: [id, email, status]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: register-reader
+scope:
+  domain: library
+  boundedContext: members
+  aggregate: reader
+metadata:
+  annotations:
+    esdm-extensions.io/lifecycle: create
+data:
+  type: object
+  properties:
+    name: { type: string }
+    email: { type: string }
+  required: [name, email]
+publishes:
+  - reader-registered
+---
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: issue-card
+scope:
+  domain: library
+  boundedContext: members
+  aggregate: reader
+metadata:
+  annotations:
+    esdm-extensions.io/lifecycle: mutate
+data:
+  type: object
+  properties:
+    id: { type: string }
+    cardNumber: { type: string }
+    validUntil: { type: string, format: date }
+  required: [id, cardNumber, validUntil]
+publishes:
+  - card-issued
+---
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: block-reader
+scope:
+  domain: library
+  boundedContext: members
+  aggregate: reader
+metadata:
+  annotations:
+    esdm-extensions.io/lifecycle: mutate
+data:
+  type: object
+  properties:
+    id: { type: string }
+    reason: { type: string }
+  required: [id, reason]
+publishes:
+  - reader-blocked
+---
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: unblock-reader
+scope:
+  domain: library
+  boundedContext: members
+  aggregate: reader
+metadata:
+  annotations:
+    esdm-extensions.io/lifecycle: mutate
+data:
+  type: object
+  properties:
+    id: { type: string }
+  required: [id]
+publishes:
+  - reader-unblocked
+---
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: close-account
+scope:
+  domain: library
+  boundedContext: members
+  aggregate: reader
+metadata:
+  annotations:
+    esdm-extensions.io/lifecycle: delete
+data:
+  type: object
+  properties:
+    id: { type: string }
+  required: [id]
+publishes:
+  - account-closed
+---
+# Proposal 0007: one library card per e-mail address. Closing the account frees the address.
+apiVersion: schema.esdm.io/core/v1
+kind: dynamic-consistency-boundary
+name: one-card-per-email
+description: >-
+  At most one current reader holds an e-mail address. A sign-up with an address that a current
+  reader holds is refused.
+metadata:
+  annotations:
+    esdm-extensions.io/lang: feel
+scope:
+  domain: library
+  boundedContext: members
+identifiedBy:
+  - name: email
+    source: command-payload
+    field: email
+consults:
+  - boundedContext: members
+    aggregate: reader
+    event: reader-registered
+    criteria: event.email = email
+  - boundedContext: members
+    aggregate: reader
+    event: account-closed
+    criteria: event.email = email
+invariants:
+  - name: one-current-reader
+    rule: count(events[type = "reader-registered"]) - count(events[type = "account-closed"]) <= 1
+---
+apiVersion: schema.esdm.io/core/v1
+kind: read-model
+name: readers
+scope:
+  domain: library
+  boundedContext: members
+paradigm: tabular
+schema:
+  type: object
+  properties:
+    id: { type: string }
+    name: { type: string }
+    email: { type: string }
+    cardNumber: { type: string, default: '' }
+    validUntil: { type: string, default: '' }
+    status: { type: string }
+  required: [id, name, email, cardNumber, validUntil, status]
+projections:
+  - boundedContext: members
+    aggregate: reader
+    event: reader-registered
+    rule: Insert a row with the reader's fields.
+  - boundedContext: members
+    aggregate: reader
+    event: card-issued
+    rule: Set cardNumber, validUntil and status to the event's.
+  - boundedContext: members
+    aggregate: reader
+    event: reader-blocked
+    rule: Set status to the event's status.
+  - boundedContext: members
+    aggregate: reader
+    event: reader-unblocked
+    rule: Set status to the event's status.
+  - boundedContext: members
+    aggregate: reader
+    event: account-closed
+    rule: Delete the row.
+---
+apiVersion: schema.esdm.io/core/v1
+kind: query
+name: list-readers
+metadata:
+  annotations:
+    esdm-extensions.io/lang: feel
+scope:
+  domain: library
+  boundedContext: members
+readModel: readers
+parameters:
+  type: object
+  properties:
+    status: { type: string, enum: [registered, active, blocked] }
+    sort:
+      type: string
+      enum: [name]
+      default: name
+    page: { type: integer, minimum: 1, default: 1 }
+    pageSize: { type: integer, minimum: 1, maximum: 100, default: 25 }
+constraints:
+  - name: with-status
+    rule: row.status = status
+result:
+  type: array
+  items:
+    type: object
+---
+# Proposal 0008: the desk scans a card.
+apiVersion: schema.esdm.io/core/v1
+kind: query
+name: get-reader-by-card
+metadata:
+  annotations:
+    esdm-extensions.io/lang: feel
+scope:
+  domain: library
+  boundedContext: members
+readModel: readers
+parameters:
+  type: object
+  properties:
+    cardNumber: { type: string }
+  required: [cardNumber]
+constraints:
+  - name: by-card
+    rule: row.cardNumber = cardNumber
+result:
+  type: object
+---
+# Proposal 0005: an unpaid fee blocks the reader, a paid one lifts the block. The mappings
+# assign the reader's id, so no new reader is minted, and give the block a constant reason.
+apiVersion: schema.esdm.io/core/v1
+kind: policy
+name: block-on-fee
+metadata:
+  annotations:
+    esdm-extensions.io/mapping: '{ id: readerId, reason: "unpaid fee" }'
+scope:
+  domain: library
+deliveryGuarantee: at-most-once
+handles:
+  - boundedContext: fines
+    aggregate: fine
+    event: fine-charged
+emits:
+  - boundedContext: members
+    aggregate: reader
+    command: block-reader
+---
+apiVersion: schema.esdm.io/core/v1
+kind: policy
+name: unblock-on-payment
+metadata:
+  annotations:
+    esdm-extensions.io/mapping: '{ id: readerId }'
+scope:
+  domain: library
+deliveryGuarantee: at-most-once
+handles:
+  - boundedContext: fines
+    aggregate: fine
+    event: fine-paid
+emits:
+  - boundedContext: members
+    aggregate: reader
+    command: unblock-reader

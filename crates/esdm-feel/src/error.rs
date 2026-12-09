@@ -8,6 +8,10 @@ pub struct ParseError {
 }
 
 impl ParseError {
+    pub(crate) fn context() -> ParseError {
+        ParseError::new("a context literal is no value inside an expression")
+    }
+
     pub fn new(message: impl Into<String>) -> ParseError {
         ParseError {
             message: message.into(),
@@ -37,8 +41,8 @@ pub enum EmitError {
     },
     #[error("the mapping assigns \"{0}\", which the target does not have")]
     UnknownTarget(String),
-    #[error("duration() takes a string literal")]
-    DurationNotLiteral,
-    #[error("unsupported duration \"{0}\" - use P<n>D or P<n>W")]
-    UnsupportedDuration(String),
+    #[error("a filter is checked before it is compiled")]
+    Unchecked,
+    #[error("duration() takes a literal of the form P<n>D or P<n>W")]
+    Duration,
 }

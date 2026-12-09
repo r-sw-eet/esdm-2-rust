@@ -1,5 +1,5 @@
 # The domain, its bounded contexts and the systems outside it. Grown from the public-library
-# example of esdm-2-symfony (mapped from BPMN through proposal 0003) into one model that uses
+# example of esdm-2-symfony (mapped from BPMN through proposal 2001) into one model that uses
 # proposals 0001 to 0010 together.
 apiVersion: schema.esdm.io/core/v1
 kind: domain

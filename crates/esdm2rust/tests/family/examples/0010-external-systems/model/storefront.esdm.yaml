@@ -1,0 +1,161 @@
+apiVersion: schema.esdm.io/core/v1
+kind: domain
+name: storefront
+description: >-
+  A domain that charges through a payment provider and sends its mail through Postbox. The provider
+  calls back when a payment settles; the route turns that call into one command.
+---
+apiVersion: schema.esdm.io/core/v1
+kind: bounded-context
+name: billing
+scope:
+  domain: storefront
+---
+apiVersion: schema.esdm.io/core/v1
+kind: bounded-context
+name: listing
+scope:
+  domain: storefront
+---
+apiVersion: schema.esdm.io/core/v1
+kind: external-system
+name: psp
+description: Payment provider. We create charges; it calls back when they settle.
+scope:
+  domain: storefront
+direction: bidirectional
+category: payment
+capabilities:
+  - create-charge
+  - receive-payment-settled
+---
+apiVersion: schema.esdm.io/core/v1
+kind: external-system
+name: postbox
+description: Transactional email provider.
+scope:
+  domain: storefront
+direction: outbound
+category: mail
+capabilities:
+  - send-transactional-template
+---
+apiVersion: schema.esdm.io/core/v1
+kind: aggregate
+name: payment
+scope:
+  domain: storefront
+  boundedContext: billing
+identifiedBy:
+  source: state
+  field: id
+state:
+  type: object
+  properties:
+    id: { type: string }
+    amount: { type: integer }
+    currency: { type: string }
+    status: { type: string, default: open }
+  required: [id, amount, currency, status]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: settled
+scope:
+  domain: storefront
+  boundedContext: billing
+  aggregate: payment
+data:
+  type: object
+  properties:
+    id: { type: string }
+    amount: { type: integer }
+    status: { type: string, default: settled }
+  required: [id, amount, status]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: settle-payment
+scope:
+  domain: storefront
+  boundedContext: billing
+  aggregate: payment
+data:
+  type: object
+  properties:
+    id: { type: string }
+    amount: { type: integer }
+  required: [id, amount]
+publishes: [settled]
+# The webhook is the first word about a payment, so settling starts its stream.
+metadata:
+  annotations:
+    esdm-extensions.io/lifecycle: create
+---
+apiVersion: schema.esdm.io/core/v1
+kind: aggregate
+name: company
+scope:
+  domain: storefront
+  boundedContext: listing
+identifiedBy:
+  source: state
+  field: id
+state:
+  type: object
+  properties:
+    id: { type: string }
+    name: { type: string }
+  required: [id, name]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: listed
+scope:
+  domain: storefront
+  boundedContext: listing
+  aggregate: company
+data:
+  type: object
+  properties:
+    id: { type: string }
+    name: { type: string }
+    email: { type: string }
+  required: [id, name, email]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: list-company
+scope:
+  domain: storefront
+  boundedContext: listing
+  aggregate: company
+data:
+  type: object
+  properties:
+    id: { type: string }
+    name: { type: string }
+    email: { type: string }
+  required: [id, name, email]
+publishes: [listed]
+metadata:
+  annotations:
+    esdm-extensions.io/lifecycle: create
+---
+apiVersion: schema.esdm.io/core/v1
+kind: event-handler
+name: send-welcome-mail
+scope:
+  domain: storefront
+deliveryGuarantee: at-most-once
+idempotency:
+  owner: self
+  strategy: 'Sending the same template twice is harmless; a replay sends a duplicate mail at worst.'
+handles:
+  - boundedContext: listing
+    aggregate: company
+    event: listed
+sideEffects:
+  - type: external-call
+    externalSystem: postbox
+    rule: send the welcome mail with the listing template

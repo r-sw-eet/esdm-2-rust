@@ -1,0 +1,23 @@
+# Aggregate state machine (0001) for the order, with the 0002 full-support guard on
+# expedite-order: arithmetic, if/then/else, every over the items collection, and date()
+# plus duration() date arithmetic.
+apiVersion: schema.esdm.io/state-machine/v1
+kind: state-machine
+name: order-lifecycle
+scope:
+  domain: feel
+  boundedContext: shopping
+  aggregate: order
+initial: placed
+states:
+  - { name: placed }
+  - { name: expedited }
+  - { name: cancelled, final: true }
+transitions:
+  - { on: placed, to: placed }
+  - { on: expedited, to: expedited }
+  - { on: cancelled, to: cancelled }
+admits:
+  - { command: place-order, from: [placed, expedited] }
+  - { command: expedite-order, from: [placed] , when: 'every item in items satisfies item != "" and (if quantity > 1 then amount * quantity >= 5000 else amount >= 99999)' }
+  - { command: cancel-order, from: [placed, expedited] }

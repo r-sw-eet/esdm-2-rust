@@ -54,4 +54,4 @@ scenarios:
       command: finish-production
       data: { id: "f0000000-0000-0000-0000-000000000002" }
     then:
-      rejection: { reason: production that has not started cannot be finished }
+      rejection: { invariant: production-that-has-not-started-cannot-be-finished }

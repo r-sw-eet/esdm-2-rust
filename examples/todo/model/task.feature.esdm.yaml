@@ -64,4 +64,4 @@ scenarios:
       command: rename-task
       data: { id: "11111111-1111-1111-1111-111111111111", title: "Hacked" }
     then:
-      rejection: { reason: a deleted task cannot be renamed }
+      rejection: { invariant: a-deleted-task-cannot-be-renamed }

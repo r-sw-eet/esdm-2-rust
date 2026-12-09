@@ -1,0 +1,17 @@
+{
+  "suite": "arming-id",
+  "function": "process.arming_id",
+  "description": "The id of one arming of a timer (R11-3): the UUIDv5 in the URL namespace of <manager>:<instance>:<timer>:<trigger>. The trigger is the position of the event as text, or the arming id of the timer that armed it.",
+  "cases": [
+    {"id":"event","input":{"manager":"loan-watch","instance":"l1","timer":"remind","trigger":"12"},"expect":{"value":"224155bf-d62e-55dd-8f5d-24e6b80a7bb3"}},
+    {"id":"event-zero","input":{"manager":"loan-watch","instance":"l1","timer":"remind","trigger":"0"},"expect":{"value":"c61a987d-be11-5710-b434-76c2d4c6d874"}},
+    {"id":"other-timer-of-the-same-event","input":{"manager":"loan-watch","instance":"l1","timer":"overdue","trigger":"12"},"expect":{"value":"f478db15-24fc-5837-a7c3-a8322b16c3e1"}},
+    {"id":"other-instance","input":{"manager":"loan-watch","instance":"l2","timer":"remind","trigger":"12"},"expect":{"value":"3e530aa3-63d7-5634-9ef6-71e7ac480113"}},
+    {"id":"armed-again-by-its-own-firing","input":{"manager":"loan-watch","instance":"l1","timer":"remind","trigger":"224155bf-d62e-55dd-8f5d-24e6b80a7bb3"},"expect":{"value":"ea65fb5f-c036-57a0-a919-8a20e2f896a1"}},
+    {"id":"armed-by-an-arming-of-an-older-release","input":{"manager":"loan-watch","instance":"l1","timer":"remind","trigger":"6f9619ff-8b86-4d01-b42d-00cf4fc964ff"},"expect":{"value":"3f0a12d2-4e01-507a-b55f-b04f4406f4c6"}},
+    {"id":"instance-with-a-colon","input":{"manager":"loan-watch","instance":"a:b","timer":"remind","trigger":"3"},"expect":{"value":"de9448cb-da98-5ddd-98e4-dffc5d8788b0"}},
+    {"id":"instance-beyond-ascii","input":{"manager":"trial-expiry","instance":"Müller","timer":"trial-end","trigger":"3"},"expect":{"value":"e42e1653-8a0c-5bcd-aca0-4aadd149f081"}},
+    {"id":"other-manager","input":{"manager":"trial-expiry","instance":"l1","timer":"remind","trigger":"12"},"expect":{"value":"9f5466f3-7f60-5a22-ba27-f38172cdd811"}},
+    {"id":"position-beyond-32-bits","input":{"manager":"loan-watch","instance":"l1","timer":"remind","trigger":"9007199254740991"},"expect":{"value":"6e9ecae1-e9e0-5e98-be24-ddf030c09c10"}}
+  ]
+}

@@ -1,4 +1,4 @@
-use esdm_model::{Lifecycle, ModelError, RawDocument, create_model, lifecycle_from_name};
+use esdm_model::{Lifecycle, ModelError, ModelOptions, RawDocument, create_model, lifecycle_from_name};
 use serde_json::{Value, json};
 
 fn doc(value: Value) -> RawDocument {
@@ -90,7 +90,7 @@ fn documents() -> Vec<RawDocument> {
 
 #[test]
 fn wires_aggregates_commands_events_and_the_state_machine() {
-    let model = create_model(&documents()).unwrap();
+    let model = create_model(&documents(), &ModelOptions::default()).unwrap();
 
     assert_eq!(model.domain, "shop");
     let order = model.aggregate("sales", "order").unwrap();
@@ -127,7 +127,7 @@ fn wires_aggregates_commands_events_and_the_state_machine() {
 
 #[test]
 fn wires_read_models_and_queries_into_the_context() {
-    let model = create_model(&documents()).unwrap();
+    let model = create_model(&documents(), &ModelOptions::default()).unwrap();
     let sales = model.bounded_context("sales").unwrap();
 
     let read_model = sales.read_model("order-list").unwrap();
@@ -139,7 +139,7 @@ fn wires_read_models_and_queries_into_the_context() {
 
 #[test]
 fn rejects_a_model_without_a_domain_document() {
-    let err = create_model(&[doc(json!({ "kind": "bounded-context", "name": "x" }))]).unwrap_err();
+    let err = create_model(&[doc(json!({ "kind": "bounded-context", "name": "x" }))], &ModelOptions::default()).unwrap_err();
     assert!(matches!(err, ModelError::NoDomain));
     assert!(err.to_string().contains("no `domain` document"));
 }
@@ -151,8 +151,8 @@ fn rejects_an_invalid_lifecycle_annotation() {
         "metadata".into(),
         json!({ "annotations": { "esdm-extensions.io/lifecycle": "explode" } }),
     );
-    let err = create_model(&docs).unwrap_err();
-    assert_eq!(err.to_string(), "\"explode\" is not a valid lifecycle");
+    let err = create_model(&docs, &ModelOptions::default()).unwrap_err();
+    assert_eq!(err.to_string(), "place-order: \"explode\" is not a valid lifecycle (create, mutate or delete)");
 }
 
 #[test]
@@ -183,7 +183,7 @@ fn event_annotations_override_type_and_lifecycle() {
         "esdm-extensions.io/lifecycle": "delete"
     } });
     docs[6].insert("metadata".into(), annotations);
-    let model = create_model(&docs).unwrap();
+    let model = create_model(&docs, &ModelOptions::default()).unwrap();
     let paid = model
         .aggregate("sales", "order")
         .unwrap()
@@ -204,7 +204,7 @@ fn keeps_nested_properties_and_array_elements() {
     docs[2]["state"]["properties"]["tags"] =
         json!({ "type": "array", "items": { "type": "string" } });
     docs[2]["state"]["properties"]["blob"] = json!({});
-    let model = create_model(&docs).unwrap();
+    let model = create_model(&docs, &ModelOptions::default()).unwrap();
     let state = &model.aggregate("sales", "order").unwrap().state;
 
     let city = state.field("address").unwrap().property("city").unwrap();
@@ -223,7 +223,7 @@ fn skips_events_and_commands_of_unknown_aggregates_and_creates_implicit_contexts
     docs.push(doc(
         json!({ "kind": "query", "name": "q", "scope": {}, "readModel": "r" }),
     ));
-    let model = create_model(&docs).unwrap();
+    let model = create_model(&docs, &ModelOptions::default()).unwrap();
     let names: Vec<_> = model
         .bounded_contexts
         .iter()
@@ -243,7 +243,6 @@ fn reads_policies_and_aggregate_features() {
         "handles": [{ "boundedContext": "sales", "aggregate": "order", "event": "order-placed" }],
         "emits": { "aggregate": "order", "command": "pay-order" }
     })));
-    docs.push(doc(json!({ "kind": "policy", "name": "external", "handles": [{ "event": "x" }], "emits": [{ "aggregate": "y" }] })));
     docs.push(doc(json!({
         "kind": "feature",
         "name": "order-lifecycle",
@@ -261,13 +260,12 @@ fn reads_policies_and_aggregate_features() {
     docs.push(doc(
         json!({ "kind": "feature", "name": "read-side", "scope": { "readModel": "order-list" } }),
     ));
-    let model = create_model(&docs).unwrap();
+    let model = create_model(&docs, &ModelOptions::default()).unwrap();
 
     assert_eq!(model.policies.len(), 1);
     let policy = &model.policies[0];
-    assert_eq!(policy.handle_event, "order-placed");
-    assert_eq!(policy.emit_context, "default");
-    assert_eq!(policy.emit_command, "pay-order");
+    assert_eq!(policy.handles[0].event, "order-placed");
+    assert_eq!((policy.emits[0].bounded_context.as_str(), policy.emits[0].command.as_str()), ("default", "pay-order"));
     assert_eq!(policy.mapping, "{ orderId: order-id }");
 
     assert_eq!(model.features.len(), 1);

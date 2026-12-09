@@ -133,9 +133,9 @@ impl Observations {
 }
 
 /// Stands in for a missing field or record in a divergence.
-pub const ABSENT: &str = "<absent>";
+pub const ABSENT: &str = "absent";
 /// The field name of a divergence about a whole record being missing or extra.
-pub const RECORD_FIELD: &str = "(record)";
+pub const RECORD_FIELD: &str = "record";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Divergence {
@@ -152,11 +152,13 @@ pub struct Comparison {
     pub records: usize,
     pub failures: Vec<Divergence>,
     pub registered: Vec<Divergence>,
+    /// Checkpoints that missed what the scenario itself expects of them.
+    pub misses: usize,
 }
 
 impl Comparison {
     pub fn passed(&self) -> bool {
-        self.failures.is_empty()
+        self.failures.is_empty() && self.misses == 0
     }
 
     pub fn failing_records(&self) -> usize {
@@ -183,7 +185,8 @@ impl Comparison {
             )
         } else {
             format!(
-                "[FAIL] {app} [{target}]: {} unregistered divergences in {} of {} records ({} registered)",
+                "[FAIL] {app} [{target}]: {} missed expectations, {} unregistered divergences in {} of {} records ({} registered)",
+                self.misses,
                 self.failures.len(),
                 self.failing_records(),
                 self.records,

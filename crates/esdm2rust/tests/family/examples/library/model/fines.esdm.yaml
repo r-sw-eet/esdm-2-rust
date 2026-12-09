@@ -1,0 +1,185 @@
+apiVersion: schema.esdm.io/core/v1
+kind: aggregate
+name: fine
+description: A fee for an overdue loan, in cents.
+scope:
+  domain: library
+  boundedContext: fines
+identifiedBy:
+  source: state
+  field: id
+state:
+  type: object
+  properties:
+    id: { type: string }
+    readerId: { type: string, default: '' }
+    loanId: { type: string, default: '' }
+    amount: { type: integer, default: 0 }
+    paidOn: { type: string, format: date, default: '' }
+    reason: { type: string, default: '' }
+  required: [id, readerId, loanId, amount, paidOn, reason]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: fine-charged
+scope:
+  domain: library
+  boundedContext: fines
+  aggregate: fine
+data:
+  type: object
+  properties:
+    id: { type: string }
+    readerId: { type: string }
+    loanId: { type: string }
+    amount: { type: integer }
+    status: { type: string, default: outstanding }
+  required: [id, readerId, loanId, amount, status]
+---
+# The reader travels with the payment, so the policy unblock-on-payment can find the reader.
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: fine-paid
+scope:
+  domain: library
+  boundedContext: fines
+  aggregate: fine
+data:
+  type: object
+  properties:
+    id: { type: string }
+    readerId: { type: string }
+    paidOn: { type: string, format: date }
+    status: { type: string, default: paid }
+  required: [id, readerId, paidOn, status]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: fine-waived
+scope:
+  domain: library
+  boundedContext: fines
+  aggregate: fine
+data:
+  type: object
+  properties:
+    id: { type: string }
+    reason: { type: string }
+    status: { type: string, default: waived }
+  required: [id, reason, status]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: charge-fine
+scope:
+  domain: library
+  boundedContext: fines
+  aggregate: fine
+metadata:
+  annotations:
+    esdm-extensions.io/lifecycle: create
+data:
+  type: object
+  properties:
+    readerId: { type: string }
+    loanId: { type: string }
+    amount: { type: integer }
+  required: [readerId, loanId, amount]
+publishes:
+  - fine-charged
+---
+# Sent by the payment provider's webhook (proposal 0010), or by the desk for a cash payment.
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: pay-fine
+scope:
+  domain: library
+  boundedContext: fines
+  aggregate: fine
+metadata:
+  annotations:
+    esdm-extensions.io/lifecycle: mutate
+data:
+  type: object
+  properties:
+    id: { type: string }
+    paidOn: { type: string, format: date }
+  required: [id, paidOn]
+publishes:
+  - fine-paid
+---
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: waive-fine
+scope:
+  domain: library
+  boundedContext: fines
+  aggregate: fine
+metadata:
+  annotations:
+    esdm-extensions.io/lifecycle: mutate
+data:
+  type: object
+  properties:
+    id: { type: string }
+    reason: { type: string }
+  required: [id, reason]
+publishes:
+  - fine-waived
+---
+apiVersion: schema.esdm.io/core/v1
+kind: read-model
+name: fines
+scope:
+  domain: library
+  boundedContext: fines
+paradigm: tabular
+schema:
+  type: object
+  properties:
+    id: { type: string }
+    readerId: { type: string }
+    loanId: { type: string }
+    amount: { type: integer }
+    paidOn: { type: string, default: '' }
+    status: { type: string }
+  required: [id, readerId, loanId, amount, paidOn, status]
+projections:
+  - boundedContext: fines
+    aggregate: fine
+    event: fine-charged
+    rule: Insert a row with the fee's fields.
+  - boundedContext: fines
+    aggregate: fine
+    event: fine-paid
+    rule: Set paidOn and status to the event's.
+  - boundedContext: fines
+    aggregate: fine
+    event: fine-waived
+    rule: Set status to the event's status.
+---
+# Proposal 0008: the fees of one reader, open ones only when asked.
+apiVersion: schema.esdm.io/core/v1
+kind: query
+name: list-fines
+metadata:
+  annotations:
+    esdm-extensions.io/lang: feel
+scope:
+  domain: library
+  boundedContext: fines
+readModel: fines
+parameters:
+  type: object
+  properties:
+    readerId: { type: string }
+    status: { type: string, enum: [outstanding, paid, waived] }
+constraints:
+  - name: of-reader
+    rule: row.readerId = readerId
+  - name: with-status
+    rule: row.status = status
+result:
+  type: array
+  items:
+    type: object

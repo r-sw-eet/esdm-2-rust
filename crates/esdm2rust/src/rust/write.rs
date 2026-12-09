@@ -5,7 +5,7 @@ use serde_json::{Map, Value};
 use super::Lines;
 use super::boundary;
 use super::feel;
-use super::types::{default_literal, ident, is_optional_input, key, owned, rust_string, rust_type};
+use super::types::{default_literal, ident, is_copy, is_optional_input, key, owned, rust_string, rust_type};
 
 pub fn event_enum(aggregate: &Aggregate) -> String {
     studly(&aggregate.name) + "Event"
@@ -26,6 +26,15 @@ pub fn runnable_commands(aggregate: &Aggregate) -> Vec<(&Command, &Event)> {
         .iter()
         .filter_map(|c| c.primary_event().and_then(|e| aggregate.event(e)).map(|e| (c, e)))
         .collect()
+}
+
+/// The name of the identity in a command; a free-standing one mints it and has none.
+fn identity(aggregate: &Aggregate) -> Option<&str> {
+    (!aggregate.free).then_some(aggregate.identity_field.as_str())
+}
+
+fn created_at<'a>(aggregate: &Aggregate, command: &'a Command) -> Option<&'a Field> {
+    identity(aggregate).and_then(|name| command.data.field(name))
 }
 
 /// The module for one aggregate: events, state and fold, commands, deciders, HTTP handlers, tests.
@@ -49,9 +58,13 @@ pub fn aggregate_module(model: &Model, aggregate: &Aggregate) -> Result<String, 
     out.blank();
     events(&mut out, aggregate);
     state(&mut out, aggregate)?;
-    for (command, event) in runnable_commands(aggregate) {
-        command_input(&mut out, command);
-        decider(&mut out, aggregate, command, event)?;
+    for (command, _) in runnable_commands(aggregate) {
+        let taken = |field: &Field| command.publishes.iter().filter_map(|e| aggregate.event(e)).any(|e| e.data.field(&field.name).is_some());
+        if !command.data.fields.iter().all(taken) {
+            out.push("#[allow(dead_code, reason = \"no event takes every field over\")]");
+        }
+        command_struct(&mut out, &studly(&command.name), &command.data, identity(aggregate).unwrap_or_default());
+        decider(&mut out, model, aggregate, command)?;
     }
     if has_commands {
         handlers(&mut out, model, aggregate);
@@ -66,8 +79,8 @@ pub fn aggregate_module(model: &Model, aggregate: &Aggregate) -> Result<String, 
 
 fn events(out: &mut Lines, aggregate: &Aggregate) {
     let name = event_enum(aggregate);
-    out.push("// Variant names come from the model, where events usually repeat the aggregate name.");
-    out.push("#[allow(clippy::enum_variant_names)]");
+    out.push("// Names and sizes of the variants come from the model, where events usually repeat the aggregate name.");
+    out.push("#[allow(clippy::enum_variant_names, clippy::large_enum_variant)]");
     out.push("#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]");
     out.push("#[serde(tag = \"type\", content = \"payload\")]");
     out.push(format!("pub enum {name} {{"));
@@ -80,23 +93,34 @@ fn events(out: &mut Lines, aggregate: &Aggregate) {
     out.push(format!("impl DomainEvent for {name} {{}}"));
     out.blank();
     for event in &aggregate.events {
-        payload_struct(out, &studly(&event.name), &event.data, true);
+        event_struct(out, &studly(&event.name), &event.data);
     }
 }
 
-/// Whether a field's items or properties declare a schema a plain JSON value would not check.
-fn has_inner_schema(field: &Field) -> bool {
-    match field.json_type.as_str() {
-        "array" => field.element.as_deref().is_some_and(|item| item.json_type != "mixed" || has_inner_schema(item)),
-        "object" => !field.nested.is_empty(),
-        _ => false,
+/// An event's payload. Every field is optional: one that is absent stays absent, and an older event still replays;
+/// whether a payload fits the model is the schema check's to say, not the type's.
+fn event_struct(out: &mut Lines, name: &str, schema: &Schema) {
+    out.push("#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]");
+    if schema.fields.is_empty() {
+        out.push(format!("pub struct {name} {{}}"));
+        out.blank();
+        return;
     }
+    out.push(format!("pub struct {name} {{"));
+    for field in &schema.fields {
+        out.push(format!(
+            "    #[serde(rename = {}, default, deserialize_with = \"crate::store::stated\", skip_serializing_if = \"Option::is_none\")]",
+            rust_string(&key(&field.name))
+        ));
+        out.push(format!("    pub {}: Option<{}>,", ident(&field.name), rust_type(field)));
+    }
+    out.push("}");
+    out.blank();
 }
 
-/// A payload or command struct. Event fields all default, so an older event still replays.
-fn payload_struct(out: &mut Lines, name: &str, schema: &Schema, is_event: bool) {
-    let derives = if is_event { "Debug, Clone, PartialEq, Serialize, Deserialize" } else { "Debug, Clone, Deserialize" };
-    out.push(format!("#[derive({derives})]"));
+/// A command's data, read after its schema check; the identity stays the JSON value the caller sent.
+fn command_struct(out: &mut Lines, name: &str, schema: &Schema, identity: &str) {
+    out.push("#[derive(Debug, Clone, Deserialize)]");
     if schema.fields.is_empty() {
         out.push(format!("pub struct {name} {{}}"));
         out.blank();
@@ -104,42 +128,47 @@ fn payload_struct(out: &mut Lines, name: &str, schema: &Schema, is_event: bool) 
     }
     out.push(format!("pub struct {name} {{"));
     let mut defaults = Vec::new();
-    let mut shapes = Vec::new();
     for field in &schema.fields {
-        let optional = !is_event && is_optional_input(field);
         let mut attrs = vec![format!("rename = {}", rust_string(&key(&field.name)))];
-        if field.has_default && !optional {
+        let ty = if field.name == identity { "Value" } else { rust_type(field) };
+        let optional = field.name == identity || is_optional_input(field);
+        if optional {
+            attrs.push("default".to_owned());
+            attrs.push("deserialize_with = \"crate::store::stated\"".to_owned());
+        } else if field.has_default {
             let function = format!("default_{}_{}", ident(name).trim_start_matches("r#"), ident(&field.name).trim_start_matches("r#"));
             attrs.push(format!("default = {}", rust_string(&function)));
             defaults.push((function, field));
-        } else if is_event || optional {
-            attrs.push("default".to_owned());
-        }
-        let ty = rust_type(field);
-        let ty = if optional { format!("Option<{ty}>") } else { ty.to_owned() };
-        if has_inner_schema(field) {
-            let function = format!("shape_{}_{}", esdm_model::names::snake(name), ident(&field.name).trim_start_matches("r#"));
-            attrs.push(format!("deserialize_with = {}", rust_string(&function)));
-            shapes.push((function, ty.clone(), field));
         }
         out.push(format!("    #[serde({})]", attrs.join(", ")));
-        out.push(format!("    pub {}: {ty},", ident(&field.name)));
+        out.push(format!("    pub {}: {},", ident(&field.name), if optional { format!("Option<{ty}>") } else { ty.to_owned() }));
     }
     out.push("}");
     out.blank();
-    for (function, ty, field) in shapes {
-        let schema = serde_json::Value::Object(field.schema.clone()).to_string();
-        out.push(format!("fn {function}<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<{ty}, D::Error> {{"));
-        out.push(format!("    crate::store::shaped(deserializer, {})", rust_string(&schema)));
-        out.push("}");
-        out.blank();
-    }
     for (function, field) in defaults {
         out.push(format!("fn {function}() -> {} {{", rust_type(field)));
         out.push(format!("    {}", default_literal(field)));
         out.push("}");
         out.blank();
     }
+}
+
+/// A command's JSON schema as its router checks it: top-level names in their wire form, the identity of any type.
+fn command_schema(aggregate: &Aggregate, command: &Command) -> String {
+    let mut schema = wire_schema(&command.data);
+    if let Some(name) = identity(aggregate)
+        && let Some(Value::Object(identity)) = schema["properties"].get_mut(key(name))
+    {
+        identity.remove("type");
+    }
+    schema.to_string()
+}
+
+/// The JSON schema of a payload with its top-level names in their wire form.
+pub fn wire_schema(schema: &Schema) -> Value {
+    let properties: Map<String, Value> = schema.fields.iter().map(|f| (key(&f.name), Value::Object(f.schema.clone()))).collect();
+    let required: Vec<String> = schema.fields.iter().filter(|f| f.required && !f.has_default).map(|f| key(&f.name)).collect();
+    serde_json::json!({ "type": "object", "properties": properties, "required": required })
 }
 
 fn state(out: &mut Lines, aggregate: &Aggregate) -> Result<(), String> {
@@ -153,14 +182,18 @@ fn state(out: &mut Lines, aggregate: &Aggregate) -> Result<(), String> {
     out.push("#[derive(Debug, Clone, Default, PartialEq)]");
     out.push(format!("pub struct {name} {{"));
     out.push(format!("    pub {}: String,", ident(&aggregate.identity_field)));
-    for field in aggregate.non_identity_state() {
-        out.push(format!("    pub {}: {},", ident(&field.name), rust_type(field)));
+    for field in state_fields(aggregate) {
+        out.push(format!("    pub {}: Option<{}>,", ident(&field.name), rust_type(field)));
     }
     if has_machine {
         out.push("    pub status: Option<&'static str>,");
     }
     out.push("}");
     out.blank();
+    if aggregate.commands.iter().any(|c| is_judged(aggregate, c)) {
+        out.push(format!("type Invariant = (&'static str, fn(&{name}) -> bool);"));
+        out.blank();
+    }
     out.push(format!("impl {name} {{"));
     out.push("    /// M3 `evolve`: one event applied to the state.");
     out.push(format!("    pub fn evolve(&mut self, event: &{}) {{", event_enum(aggregate)));
@@ -182,7 +215,8 @@ fn state(out: &mut Lines, aggregate: &Aggregate) -> Result<(), String> {
     out.push("    }");
     out.blank();
     out.push(format!("    pub fn fold<'a>(id: &str, events: impl IntoIterator<Item = &'a {}>) -> Self {{", event_enum(aggregate)));
-    out.push(format!("        let mut state = Self {{ {}: id.to_owned(), ..Self::default() }};", ident(&aggregate.identity_field)));
+    let rest = if state_fields(aggregate).is_empty() && !has_machine { "" } else { ", ..Self::default()" };
+    out.push(format!("        let mut state = Self {{ {}: id.to_owned(){rest} }};", ident(&aggregate.identity_field)));
     out.push("        for event in events {");
     out.push("            state.evolve(event);");
     out.push("        }");
@@ -190,8 +224,7 @@ fn state(out: &mut Lines, aggregate: &Aggregate) -> Result<(), String> {
     out.push("    }");
     out.blank();
     out.push("    /// M3 `admit`: the command is allowed in the state the subject is in, else `ILLEGAL_TRANSITION`.");
-    let used = has_machine && aggregate.state_machine.as_ref().is_some_and(|m| m.admits.iter().any(|a| !a.from.is_empty()));
-    if !used {
+    if !has_machine || !aggregate.commands.iter().any(|c| c.lifecycle != Lifecycle::Create) {
         out.push("    #[allow(dead_code, reason = \"no command of this aggregate names the states it starts from\")]");
     }
     if has_machine {
@@ -205,9 +238,53 @@ fn state(out: &mut Lines, aggregate: &Aggregate) -> Result<(), String> {
         out.push("        Ok(())");
     }
     out.push("    }");
+    invariants(out, aggregate)?;
     out.push("}");
     out.blank();
     Ok(())
+}
+
+/// The compiled invariants of an aggregate (0002), in the order of the model.
+fn rules(aggregate: &Aggregate) -> Vec<(String, esdm_feel::Node)> {
+    crate::gates::aggregates::invariants(aggregate).1
+}
+
+/// Whether the invariants judge a command: one whose events delete the aggregate ends them with it.
+fn is_judged(aggregate: &Aggregate, command: &Command) -> bool {
+    let deletes = command.publishes.iter().filter_map(|e| aggregate.event(e)).any(|e| e.lifecycle == Lifecycle::Delete);
+    !deletes && !rules(aggregate).is_empty()
+}
+
+fn invariants(out: &mut Lines, aggregate: &Aggregate) -> Result<(), String> {
+    let rules = rules(aggregate);
+    if !aggregate.commands.iter().any(|c| is_judged(aggregate, c)) {
+        return Ok(());
+    }
+    out.blank();
+    out.push("    /// The invariants of the model; null is not true.");
+    out.push("    const INVARIANTS: &[Invariant] = &[");
+    for (name, node) in &rules {
+        let test = feel::predicate(aggregate, node).map_err(|e| format!("{}: invariant {name}: {e}", aggregate.name))?;
+        out.push(format!("        ({}, |{}| {test}),", rust_string(name), if test.contains("state") { "state" } else { "_" }));
+    }
+    out.push("    ];");
+    out.blank();
+    out.push("    /// The first invariant the new events break refuses the command; an `allowed` one only if it held before them.");
+    out.push(format!("    fn keep(&self, command: &'static str, events: &[{}], allowed: &[&str]) -> Result<(), DomainError> {{", event_enum(aggregate)));
+    out.push("        let mut after = self.clone();");
+    out.push("        events.iter().for_each(|event| after.evolve(event));");
+    out.push("        match Self::INVARIANTS.iter().find(|(name, holds)| !holds(&after) && !(allowed.contains(name) && !holds(self))) {");
+    out.push("            Some((name, _)) => Err(DomainError::invariant_violation(command, name)),");
+    out.push("            None => Ok(()),");
+    out.push("        }");
+    out.push("    }");
+    Ok(())
+}
+
+/// The state's own fields; a state machine keeps `status` itself.
+fn state_fields(aggregate: &Aggregate) -> Vec<&Field> {
+    let machine = aggregate.state_machine.is_some();
+    aggregate.non_identity_state().into_iter().filter(|f| !(machine && f.name == "status")).collect()
 }
 
 /// The fold for one event: what it sets on the state, mirroring the family's reducer.
@@ -215,10 +292,15 @@ fn state_assignments(aggregate: &Aggregate, event: &Event) -> Vec<String> {
     let mut out = Vec::new();
     match event.lifecycle {
         Lifecycle::Create => {
-            for field in aggregate.non_identity_state() {
+            for field in state_fields(aggregate) {
                 let value = match event.data.field(&field.name) {
-                    Some(source) => moved(&format!("e.{}", ident(&field.name)), source, field),
-                    None => default_literal(field),
+                    Some(source) => {
+                        let default = [source, field].into_iter().find(|f| f.has_default);
+                        let value = moved(&format!("e.{}", ident(&field.name)), source, field);
+                        default.map_or(value.clone(), |_| or(&value, &with_default(field, default)))
+                    }
+                    None if field.has_default => format!("Some({})", default_literal(field)),
+                    None => continue,
                 };
                 out.push(format!("self.{} = {value};", ident(&field.name)));
             }
@@ -228,8 +310,11 @@ fn state_assignments(aggregate: &Aggregate, event: &Event) -> Vec<String> {
                 if source.name == aggregate.identity_field {
                     continue;
                 }
-                if let Some(field) = aggregate.state.field(&source.name) {
-                    out.push(format!("self.{} = {};", ident(&field.name), moved(&format!("e.{}", ident(&field.name)), source, field)));
+                if let Some(field) = state_fields(aggregate).into_iter().find(|f| f.name == source.name) {
+                    let name = ident(&field.name);
+                    out.push(format!("if e.{name}.is_some() {{"));
+                    out.push(format!("    self.{name} = {};", moved(&format!("e.{name}"), source, field)));
+                    out.push("}".to_owned());
                 }
             }
         }
@@ -247,9 +332,21 @@ fn state_assignments(aggregate: &Aggregate, event: &Event) -> Vec<String> {
     out
 }
 
-/// `expr` of field `from` as a value of field `to`: a clone, or a JSON round trip when the types differ.
+/// `field` with the default another schema of the same name declares.
+fn with_default(field: &Field, default: Option<&Field>) -> Field {
+    match default {
+        Some(source) => Field { default: source.default.clone(), has_default: true, ..field.clone() },
+        None => field.clone(),
+    }
+}
+
+/// The optional `expr` of field `from` as one of field `to`: a clone, or a JSON round trip when the types differ.
 fn moved(expr: &str, from: &Field, to: &Field) -> String {
-    if rust_type(from) == rust_type(to) { owned(expr, from) } else { format!("crate::write::convert(&{expr})") }
+    if rust_type(from) == rust_type(to) { owned_option(expr, from) } else { format!("{expr}.as_ref().and_then(crate::write::convert)") }
+}
+
+fn owned_option(expr: &str, field: &Field) -> String {
+    if is_copy(field) { expr.to_owned() } else { format!("{expr}.clone()") }
 }
 
 /// M3 `decide_<command>`.
@@ -257,11 +354,7 @@ pub fn decide_fn(command: &Command) -> String {
     format!("decide_{}", ident(&command.name).trim_start_matches("r#"))
 }
 
-fn command_input(out: &mut Lines, command: &Command) {
-    payload_struct(out, &studly(&command.name), &command.data, false);
-}
-
-fn decider(out: &mut Lines, aggregate: &Aggregate, command: &Command, event: &Event) -> Result<(), String> {
+fn decider(out: &mut Lines, model: &Model, aggregate: &Aggregate, command: &Command) -> Result<(), String> {
     let state = state_type(aggregate);
     out.push(format!("/// M3 `decide_{}`.", esdm_model::names::snake(&command.name)));
     out.push(format!(
@@ -270,71 +363,123 @@ fn decider(out: &mut Lines, aggregate: &Aggregate, command: &Command, event: &Ev
         studly(&command.name),
         event_enum(aggregate)
     ));
-    let mut uses_command = false;
     if command.lifecycle != Lifecycle::Create
-        && let Some(admit) = aggregate.state_machine.as_ref().and_then(|m| m.admit_for(&command.name))
+        && let Some(machine) = &aggregate.state_machine
     {
-        if !admit.from.is_empty() {
-            let from: Vec<_> = admit.from.iter().map(|s| rust_string(s)).collect();
-            out.push(format!("    state.admit({}, &[{}])?;", rust_string(&command.name), from.join(", ")));
-        }
-        if let Some(when) = admit.when.as_deref().filter(|w| !w.is_empty()) {
+        let admit = machine.admit_for(&command.name);
+        let from: Vec<String> = machine.admitted_in(&command.name).into_iter().map(rust_string).collect();
+        out.push(format!("    state.admit({}, &[{}])?;", rust_string(&command.name), from.join(", ")));
+        if let Some(when) = admit.and_then(|a| a.when.as_deref()).filter(|w| !w.is_empty()) {
             let expr = feel::guard(aggregate, when).map_err(|e| format!("{}.when \"{when}\": {e}", command.name))?;
             out.push(format!("    if !({expr}) {{"));
-            out.push("        return Err(DomainError::GuardViolation {".to_owned());
-            out.push(format!("            command: {},", rust_string(&command.name)));
-            out.push(format!("            message: {}.to_owned(),", rust_string(&format!("{} requires: {when}", command.name))));
-            out.push("        });");
+            out.push(format!("        return Err(DomainError::guard_violation({}, {}));", rust_string(&command.name), rust_string(when)));
             out.push("    }");
         }
     }
-    let mut fields = Vec::new();
-    for field in &event.data.fields {
-        let value = if field.name == aggregate.identity_field {
-            moved(&format!("state.{}", ident(&aggregate.identity_field)), &string_field(), field)
-        } else if let Some(input) = command.data.field(&field.name) {
-            uses_command = true;
-            let expr = format!("command.{}", ident(&input.name));
-            if is_optional_input(input) {
-                let inner = if rust_type(input) == rust_type(field) {
-                    format!("{expr}.clone()")
-                } else {
-                    format!("{expr}.as_ref().map(crate::write::convert)")
-                };
-                format!("{inner}.unwrap_or_else(|| {})", default_literal(field))
-            } else {
-                moved(&expr, input, field)
-            }
-        } else if command.lifecycle != Lifecycle::Create && aggregate.state.has(&field.name) {
-            let source = aggregate.state.field(&field.name).expect("checked by has");
-            moved(&format!("state.{}", ident(&field.name)), source, field)
-        } else {
-            default_literal(field)
-        };
-        fields.push(format!("{}: {value}", ident(&field.name)));
-    }
-    if !uses_command {
+    let events: Vec<String> = command
+        .publishes
+        .iter()
+        .filter_map(|name| aggregate.event(name))
+        .map(|event| {
+            let fields: Vec<String> = event.data.fields.iter().map(|f| format!("{}: {}", ident(&f.name), event_value(model, aggregate, command, f))).collect();
+            let body = if fields.is_empty() { String::new() } else { format!(" {} ", fields.join(", ")) };
+            format!("{}::{1}({1} {{{body}}})", event_enum(aggregate), studly(&event.name))
+        })
+        .collect();
+    if !events.iter().any(|event| event.contains("command.")) {
         out.push("    let _ = command;");
     }
-    let body = if fields.is_empty() { String::new() } else { format!(" {} ", fields.join(", ")) };
-    out.push(format!("    Ok(vec![{}::{}({} {{{body}}})])", event_enum(aggregate), studly(&event.name), studly(&event.name)));
+    if !events.iter().any(|event| event.contains("state.")) && command.lifecycle == Lifecycle::Create && !is_judged(aggregate, command) {
+        out.push("    let _ = state;");
+    }
+    if is_judged(aggregate, command) {
+        // A create has no state before it that could be broken.
+        let allowed = if command.lifecycle == Lifecycle::Create { String::new() } else { allowed(command) };
+        out.push(format!("    let events = vec![{}];", events.join(", ")));
+        out.push(format!("    state.keep({}, &events, &[{allowed}])?;", rust_string(&command.name)));
+        out.push("    Ok(events)");
+    } else {
+        out.push(format!("    Ok(vec![{}])", events.join(", ")));
+    }
     out.push("}");
     out.blank();
     Ok(())
 }
 
-fn string_field() -> Field {
-    Field {
-        name: String::new(),
-        json_type: "string".to_owned(),
-        required: true,
-        default: Value::Null,
-        has_default: false,
-        is_identity: true,
-        nested: Vec::new(),
-        element: None,
-        format: None,
-        schema: serde_json::Map::new(),
+fn allowed(command: &Command) -> String {
+    command.allowed_while_broken.iter().map(|name| rust_string(name)).collect::<Vec<_>>().join(", ")
+}
+
+/// A value, or the default of its field.
+fn or(value: &str, field: &Field) -> String {
+    let default = default_literal(field);
+    if default == "Vec::new()" {
+        return format!("Some({value}.unwrap_or_default())");
+    }
+    if default.contains('(') { format!("Some({value}.unwrap_or_else(|| {default}))") } else { format!("{value}.or(Some({default}))") }
+}
+
+/// What gives an event field its value: the command, else the key of a bound command or the state of a change, else the
+/// default of the event. An optional field nothing gives is left out.
+fn event_value(model: &Model, aggregate: &Aggregate, command: &Command, field: &Field) -> String {
+    let id = || {
+        let id = format!("Some(state.{}.clone())", ident(&aggregate.identity_field));
+        if rust_type(field) == "String" { id } else { format!("{id}.as_ref().and_then(crate::write::convert)") }
+    };
+    let or_default = |value: String| if field.has_default { or(&value, field) } else { value };
+    // Only a stream of an older model lacks what is required today; its commands still work.
+    let or_empty = |value: String| if field.required { or(&value, field) } else { or_default(value) };
+    let given = |input: &Field| {
+        let expr = format!("command.{}", ident(&input.name));
+        if is_optional_input(input) {
+            or_default(moved(&expr, input, field))
+        } else if rust_type(input) == rust_type(field) {
+            format!("Some({})", owned(&expr, input))
+        } else {
+            format!("crate::write::convert(&{expr})")
+        }
+    };
+    if identity(aggregate) == Some(field.name.as_str()) {
+        return id();
+    }
+    if let Some(input) = command.data.field(&field.name) {
+        return given(input);
+    }
+    if let Some(key) = boundary::bound(model, command).and_then(|b| b.keys.iter().find(|k| k.name == field.name)) {
+        return match (key.source.as_str(), key.field.as_deref().and_then(|f| command.data.field(f))) {
+            ("command-payload", Some(input)) => given(input),
+            ("static", _) => format!("crate::write::convert(&serde_json::json!({}))", key.value.clone().unwrap_or_default()),
+            _ => id(),
+        };
+    }
+    if command.lifecycle != Lifecycle::Create {
+        if aggregate.state_machine.is_some() && field.name == "status" && (aggregate.state.has("status") || !field.has_default) {
+            return or_default("state.status.map(str::to_owned)".to_owned());
+        }
+        if let Some(source) = state_fields(aggregate).into_iter().find(|f| f.name == field.name) {
+            return or_empty(moved(&format!("state.{}", ident(&field.name)), source, field));
+        }
+    }
+    if field.has_default { format!("Some({})", default_literal(field)) } else { "None".to_owned() }
+}
+
+/// What a command brings to the boundaries its write touches.
+fn boundary_rules(model: &Model, command: &Command) -> String {
+    let bound = boundary::bound(model, command).filter(|b| b.feel).map(|b| {
+        let keys = b.keys.iter().map(|key| {
+            let value = match (key.source.as_str(), &key.field) {
+                ("command-payload", Some(field)) => format!("command.{}", ident(field)),
+                ("static", _) => key.value.clone().unwrap_or_default().to_string(),
+                _ => "id".to_owned(),
+            };
+            format!("({}.to_owned(), serde_json::json!({value}))", rust_string(&key.name))
+        });
+        format!("({}, crate::dcb::Keys::from_iter([{}]))", rust_string(&b.name), keys.collect::<Vec<_>>().join(", "))
+    });
+    match (bound, allowed(command)) {
+        (None, names) if names.is_empty() => "crate::write::Rules::default()".to_owned(),
+        (None, names) => format!("crate::write::Rules {{ bound: None, allowed: &[{names}] }}"),
+        (Some(bound), names) => format!("crate::write::Rules {{ bound: Some({bound}), allowed: &[{names}] }}"),
     }
 }
 
@@ -350,69 +495,69 @@ fn handlers(out: &mut Lines, model: &Model, aggregate: &Aggregate) {
         let ident_name = ident(&command.name);
         let bare = ident_name.trim_start_matches("r#");
         let input = studly(&command.name);
-        out.push(format!("/// M3 `run_{bare}`: runs `{}` through the router, as the HTTP handler does. A policy or a process manager", command.name));
-        out.push("/// names itself as the `causation`, which makes a replay of its reaction a no-op.");
-        out.push("#[allow(dead_code, reason = \"only a policy or a process manager sends a typed command\")]");
-        out.push(format!(
-            "pub async fn run_{bare}(app: &AppState, command: {input}, correlation_id: &str, causation: Option<&str>) -> Result<Value, ApiError> {{"
-        ));
-        let message_type = format!("{}.{}.{}", command.domain, command.aggregate, command.name);
-        out.push(format!(
-            "    crate::otel::routed(\"commandRouter\", {}, correlation_id, execute_{bare}(app, command, correlation_id, causation)).await",
-            rust_string(&message_type)
-        ));
-        out.push("}");
+        let schema = format!("{}_SCHEMA", esdm_model::names::snake(&command.name).to_uppercase());
+        out.push(format!("static {schema}: std::sync::LazyLock<Value> = crate::write::schema!({});", rust_string(&command_schema(aggregate, command))));
         out.blank();
+        let message_type = format!("{}.{}.{}", command.domain, command.aggregate, command.name);
+        let creates = command.lifecycle == Lifecycle::Create;
+        let id_field = created_at(aggregate, command);
+        let door = format!("accept(data, &{schema}, {}, {creates})", id_field.map_or_else(|| "None".to_owned(), |f| format!("Some({})", rust_string(&key(&f.name)))));
+        let mut router = |function: &str, about: &str, read: &str| {
+            out.push(format!("/// M3 `{function}_{bare}`: {about}"));
+            if function == "run" {
+                out.push("#[allow(dead_code, reason = \"no reaction sends this command\")]");
+            }
+            out.push(format!("pub async fn {function}_{bare}(app: &AppState, data: Value, correlation_id: &str, causation: Option<&str>) -> Result<Value, ApiError> {{"));
+            out.push(format!("    let run = async {{ execute_{bare}(app, crate::http::{read}?, correlation_id, causation).await }};"));
+            out.push(format!("    crate::otel::routed(\"commandRouter\", {}, correlation_id, run).await", rust_string(&message_type)));
+            out.push("}");
+            out.blank();
+        };
+        router("accept", &format!("routes `{}` as a caller or a webhook sends it.", command.name), &door);
+        router("run", "the same for a policy or a process manager; its `causation` makes a replay of the reaction a no-op.", &format!("decode(data, &{schema})"));
         out.push(format!(
-            "pub(crate) async fn execute_{bare}(app: &AppState, command: {input}, correlation_id: &str, causation: Option<&str>) -> Result<Value, ApiError> {{"
+            "async fn execute_{bare}(app: &AppState, command: {input}, correlation_id: &str, causation: Option<&str>) -> Result<Value, ApiError> {{"
         ));
-        let id_input = command.data.field(&aggregate.identity_field);
+        let id_input = id_field.map(|f| format!("command.{}.as_ref()", ident(&f.name)));
         if command.lifecycle == Lifecycle::Create {
-            let id = match id_input {
+            match id_input {
                 // A caller-assigned identity makes the create idempotent: a repeat hits the pristine check.
-                Some(field) if is_optional_input(field) => format!(
-                    "command.{}.clone().unwrap_or_else(|| crate::write::minted_id(causation))",
-                    ident(&field.name)
-                ),
-                Some(field) if field.json_type == "string" => format!("command.{}.clone()", ident(&field.name)),
-                Some(field) => format!("command.{}.to_string()", ident(&field.name)),
-                None => "crate::write::minted_id(causation)".to_owned(),
-            };
-            out.push(format!("    let id = {id};"));
-            if id_input.is_some() {
-                out.push("    crate::write::assert_safe_id(&id)?;");
+                Some(id) => {
+                    out.push(format!("    let id = match {id} {{"));
+                    out.push("        Some(id) => crate::write::assert_safe_id(id)?.to_owned(),");
+                    out.push("        None => crate::write::minted_id(causation),");
+                    out.push("    };");
+                }
+                None => out.push("    let id = crate::write::minted_id(causation);"),
             }
             out.push("    let subject = subject(&id);");
-            out.push(format!("    let events = {name}(&{state}::fold(&id, []), &command)?;"));
+            out.push(format!("    let decide = || {name}(&{state}::fold(&id, []), &command);"));
             if checked(command) {
-                out.push(format!("    crate::write::create_checked(&app.store, &subject, {}, &events, correlation_id, causation).await?;", rust_string(&command.name)));
-                out.push(format!("    Ok(serde_json::json!({{ {}: id }}))", rust_string(&id_key)));
-                out.push("}");
-                out.blank();
-                post_handler(out, bare, &message_type);
-                continue;
+                out.push(format!("    let rules = {};", boundary_rules(model, command)));
+                out.push(format!("    crate::write::create_checked(&app.store, &subject, {}, correlation_id, causation, rules, decide).await?;", rust_string(&command.name)));
+            } else {
+                out.push("    crate::write::create(&app.store, &subject, correlation_id, causation, decide).await?;");
             }
-            out.push("    crate::write::create(&app.store, &subject, &events, correlation_id, causation).await?;");
-            out.push(format!("    Ok(serde_json::json!({{ {}: id }}))", rust_string(&id_key)));
         } else {
-            let id = match id_input {
-                Some(field) if is_optional_input(field) => format!("command.{}.clone().unwrap_or_default()", ident(&field.name)),
-                Some(field) if field.json_type == "string" => format!("command.{}.clone()", ident(&field.name)),
-                Some(field) => format!("command.{}.to_string()", ident(&field.name)),
-                None => "String::new()".to_owned(),
-            };
-            out.push(format!("    let id = {id};"));
-            let write = if checked(command) { "mutate_checked" } else { "mutate" };
-            out.push(format!("    let decide = |events: &[{events}]| {name}(&{state}::fold(&id, events), &command);"));
+            out.push(format!("    let id = crate::write::subject_id({});", id_input.unwrap_or_else(|| "None".to_owned())));
+            let (write, rules) = if checked(command) { ("mutate_checked", "rules, ") } else { ("mutate", "") };
+            out.push(format!("    let decide = |events: &[{events}]| {name}(&{state}::fold(id, events), &command);"));
+            out.push("    // An id no subject can hold names none, so no store is asked for it.");
+            out.push("    if id.is_empty() {");
+            out.push(format!("        return Err(DomainError::illegal_transition({}, None).into());", rust_string(&command.name)));
+            out.push("    }");
+            if checked(command) {
+                out.push(format!("    let rules = {};", boundary_rules(model, command)));
+            }
             out.push(format!(
-                "    crate::write::{write}(&app.store, &subject(&id), {}, correlation_id, causation, decide).await?;",
+                "    crate::write::{write}(&app.store, &subject(id), {}, correlation_id, causation, {rules}decide).await?;",
                 rust_string(&command.name)
             ));
-            out.push(format!("    Ok(serde_json::json!({{ {}: id }}))", rust_string(&id_key)));
         }
+        out.push(format!("    Ok(serde_json::json!({{ {}: id }}))", rust_string(&id_key)));
         out.push("}");
         out.blank();
-        post_handler(out, bare, &message_type);
+        post_handler(out, bare);
     }
 }
 
@@ -423,16 +568,13 @@ fn subject_fn(out: &mut Lines, aggregate: &Aggregate) {
     out.blank();
 }
 
-/// The body is decoded inside `router.route`, so a refused field is a router error (only a body
-/// that is not JSON is refused before it).
-fn post_handler(out: &mut Lines, bare: &str, message_type: &str) {
+fn post_handler(out: &mut Lines, bare: &str) {
     out.push(format!("pub async fn post_{bare}("));
     out.push("    State(app): State<AppState>,");
     out.push("    CorrelationId(correlation_id): CorrelationId,");
     out.push("    CommandBody(body): CommandBody,");
     out.push(") -> Result<Json<Value>, ApiError> {");
-    out.push(format!("    let run = async {{ execute_{bare}(&app, crate::http::decode(body)?, &correlation_id, None).await }};"));
-    out.push(format!("    crate::otel::routed(\"commandRouter\", {}, &correlation_id, run).await.map(Json)", rust_string(message_type)));
+    out.push(format!("    accept_{bare}(&app, body, &correlation_id, None).await.map(Json)"));
     out.push("}");
     out.blank();
 }

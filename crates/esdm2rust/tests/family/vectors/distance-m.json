@@ -1,0 +1,21 @@
+{
+  "suite": "distance-m",
+  "function": "query.distance_m",
+  "description": "The haversine distance in whole meters (0009 section 6). The answer may differ from value by at most tolerance.",
+  "cases": [
+    {"id":"same-point","input":{"lat1":51.2195,"lng1":-12.3727,"lat2":51.2195,"lng2":-12.3727},"expect":{"value":0,"tolerance":0}},
+    {"id":"altrup-habel","input":{"lat1":51.2195,"lng1":-12.3727,"lat2":51.3671,"lng2":-12.5367},"expect":{"value":19985,"tolerance":1}},
+    {"id":"habel-altrup","input":{"lat1":51.3671,"lng1":-12.5367,"lat2":51.2195,"lng2":-12.3727},"expect":{"value":19985,"tolerance":1}},
+    {"id":"berlin-munich","input":{"lat1":52.52,"lng1":13.405,"lat2":48.1374,"lng2":11.5755},"expect":{"value":504286,"tolerance":1}},
+    {"id":"one-degree-of-longitude-at-equator","input":{"lat1":0,"lng1":0,"lat2":0,"lng2":1},"expect":{"value":111195,"tolerance":1}},
+    {"id":"one-degree-of-latitude","input":{"lat1":0,"lng1":0,"lat2":1,"lng2":0},"expect":{"value":111195,"tolerance":1}},
+    {"id":"longitude-at-60-north","input":{"lat1":60,"lng1":0,"lat2":60,"lng2":1},"expect":{"value":55597,"tolerance":1}},
+    {"id":"pole-to-pole","input":{"lat1":90,"lng1":0,"lat2":-90,"lng2":0},"expect":{"value":20015087,"tolerance":1}},
+    {"id":"antipodes","input":{"lat1":0,"lng1":0,"lat2":0,"lng2":180},"expect":{"value":20015087,"tolerance":1}},
+    {"id":"across-the-date-line","input":{"lat1":0,"lng1":179.5,"lat2":0,"lng2":-179.5},"expect":{"value":111195,"tolerance":1}},
+    {"id":"pole-any-longitude","input":{"lat1":90,"lng1":0,"lat2":90,"lng2":120},"expect":{"value":0,"tolerance":0}},
+    {"id":"south-west","input":{"lat1":-33.8688,"lng1":151.2093,"lat2":-34.6037,"lng2":-58.3816},"expect":{"value":11801066,"tolerance":1}},
+    {"id":"ten-meters","input":{"lat1":51.2195,"lng1":-12.3727,"lat2":51.21959,"lng2":-12.3727},"expect":{"value":10,"tolerance":1}},
+    {"id":"near-antipodes","input":{"lat1":0.0001,"lng1":0,"lat2":0,"lng2":180},"expect":{"value":20015076,"tolerance":1}}
+  ]
+}

@@ -9,7 +9,7 @@ scenarios:
   - name: submit-a-request
     when:
       command: submit-request
-      data: { customerName: "Acme Co", customerEmail: "buyer@acme.test", product: "Steel bracket", quantity: 500 }
+      data: { customerName: "Acme Co", customerEmail: "buyer@acme.test", product: "Steel bracket", quantity: 500, tags: ["rush", "steel"] }
     then:
       events:
         - event: request-submitted
@@ -19,6 +19,7 @@ scenarios:
             customerEmail: "buyer@acme.test"
             product: "Steel bracket"
             quantity: 500
+            tags: ["rush", "steel"]
 ---
 apiVersion: schema.esdm.io/given-when-then/v1
 kind: feature
@@ -69,4 +70,4 @@ scenarios:
       command: accept-quote
       data: { id: "22222222-2222-2222-2222-222222222222" }
     then:
-      rejection: { reason: a quote can only be accepted once it has been sent }
+      rejection: { invariant: a-quote-can-only-be-accepted-once-it-has-been-sent }

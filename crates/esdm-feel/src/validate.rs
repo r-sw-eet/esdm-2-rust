@@ -82,7 +82,7 @@ fn collect_roots(node: &Node, out: &mut Roots, locals: &[&str]) {
             collect_roots(a, out, locals);
             collect_roots(b, out, locals);
         }
-        Node::In { e, list } => {
+        Node::In { e, list, .. } => {
             collect_roots(e, out, locals);
             list.iter().for_each(|item| collect_roots(item, out, locals));
         }
@@ -92,7 +92,7 @@ fn collect_roots(node: &Node, out: &mut Roots, locals: &[&str]) {
             inner.push(variable);
             collect_roots(predicate, out, &inner);
         }
-        Node::Filter { list, predicate } => {
+        Node::Filter { list, predicate, .. } => {
             collect_roots(list, out, locals);
             collect_roots(predicate, out, locals);
         }
@@ -103,7 +103,7 @@ fn collect_roots(node: &Node, out: &mut Roots, locals: &[&str]) {
 
 fn arithmetic(node: &Node, types: &[(&str, &str)], errors: &mut Vec<String>) {
     match node {
-        Node::Bin { op, l, r } => {
+        Node::Bin { op, l, r, .. } => {
             if op.is_arithmetic() {
                 operand(l, types, errors);
                 operand(r, types, errors);
@@ -118,9 +118,13 @@ fn arithmetic(node: &Node, types: &[(&str, &str)], errors: &mut Vec<String>) {
             arithmetic(l, types, errors);
             arithmetic(r, types, errors);
         }
-        Node::Not(e) | Node::Neg(e) => arithmetic(e, types, errors),
+        Node::Neg(e) => {
+            operand(e, types, errors);
+            arithmetic(e, types, errors);
+        }
+        Node::Not(e) => arithmetic(e, types, errors),
         Node::Call { args, .. } => args.iter().for_each(|a| arithmetic(a, types, errors)),
-        Node::Filter { list, predicate } => {
+        Node::Filter { list, predicate, .. } => {
             arithmetic(list, types, errors);
             arithmetic(predicate, types, errors);
         }
@@ -140,7 +144,7 @@ fn arithmetic(node: &Node, types: &[(&str, &str)], errors: &mut Vec<String>) {
             arithmetic(a, types, errors);
             arithmetic(b, types, errors);
         }
-        Node::In { e, list } => {
+        Node::In { e, list, .. } => {
             arithmetic(e, types, errors);
             list.iter().for_each(|item| arithmetic(item, types, errors));
         }
@@ -175,6 +179,15 @@ fn operand(node: &Node, types: &[(&str, &str)], errors: &mut Vec<String>) {
     }
 }
 
+/// A date or duration literal that does not exist is found before generation.
+fn literal_error(func: &str, argument: Option<&Node>) -> Option<String> {
+    match (func, argument) {
+        ("duration", Some(node)) => crate::emit::duration_days(node).err().map(|e| e.to_string()),
+        ("date", Some(Node::Str(text))) if !crate::runtime::date(&text.as_str().into()).is_string() => Some(format!("date(\"{text}\") is no existing day")),
+        _ => None,
+    }
+}
+
 fn bind(node: &Node, allowed: &[&str], errors: &mut Vec<String>) {
     match node {
         Node::Id(name) => {
@@ -204,11 +217,11 @@ fn bind(node: &Node, allowed: &[&str], errors: &mut Vec<String>) {
             inner.push(variable);
             bind(predicate, &inner, errors);
         }
-        Node::In { e, list } => {
+        Node::In { e, list, .. } => {
             bind(e, allowed, errors);
             list.iter().for_each(|item| bind(item, allowed, errors));
         }
-        Node::Call { func, args } => {
+        Node::Call { func, args, .. } => {
             match arity(func) {
                 None => errors.push(format!("unknown function \"{func}\"")),
                 Some(expected) if expected != args.len() => errors.push(format!(
@@ -216,7 +229,7 @@ fn bind(node: &Node, allowed: &[&str], errors: &mut Vec<String>) {
                     if expected == 1 { "" } else { "s" },
                     args.len()
                 )),
-                Some(_) => {}
+                Some(_) => errors.extend(literal_error(func, args.first())),
             }
             args.iter().for_each(|a| bind(a, allowed, errors));
         }

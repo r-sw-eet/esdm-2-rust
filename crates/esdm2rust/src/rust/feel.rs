@@ -1,8 +1,10 @@
 use std::collections::HashMap;
 
-use esdm_feel::{Binding, Emitter, FeelType};
+use esdm_feel::{Binding, Emitter, FeelType, Node, Wanted};
 use esdm_model::{Aggregate, Field, Schema};
 use serde_json::{Value, json};
+
+use crate::gates::{aggregates::state_names, names_of};
 
 use super::types::{ident, key, rust_string};
 
@@ -22,26 +24,28 @@ fn feel_type(field: &Field) -> FeelType {
 
 /// A 0001 `admits[].when` guard as a Rust boolean expression over `state`.
 pub fn guard(aggregate: &Aggregate, when: &str) -> Result<String, String> {
-    let node = esdm_feel::parse(when).map_err(|e| e.to_string())?;
-    let mut allowed: Vec<&str> = aggregate.state.fields.iter().map(|f| f.name.as_str()).collect();
-    allowed.push("status");
-    let types: Vec<(&str, &str)> = aggregate.state.fields.iter().map(|f| (f.name.as_str(), f.json_type.as_str())).collect();
-    esdm_feel::validate(&node, &allowed, &types).map_err(|e| e.errors.join("; "))?;
+    let (node, errors) = esdm_feel::read(when, &state_names(aggregate), Wanted::Predicate);
+    predicate(aggregate, &node.filter(|_| errors.is_empty()).ok_or_else(|| errors.join("; "))?)
+}
+
+/// A checked rule over the state of an aggregate as a Rust boolean expression over `state`.
+pub fn predicate(aggregate: &Aggregate, node: &Node) -> Result<String, String> {
     let scope = |name: &str| -> Option<Binding> {
         if name == "status" && aggregate.state_machine.is_some() && !aggregate.state.has("status") {
             return Some(Binding::new("state.status", FeelType::String, true));
         }
         aggregate.state.field(name).map(|f| Binding::new(format!("state.{}", ident(&f.name)), feel_type(f), false))
     };
-    Emitter::default().guard(&node, &scope).map_err(|e| e.to_string())
+    Emitter::default().guard(node, &scope).map_err(|e| e.to_string())
 }
 
 /// A 0005 reaction mapping: command field name to a Rust expression for its JSON value, read from `p`.
 pub fn mapping(text: &str, event: &Schema) -> Result<HashMap<String, String>, String> {
-    let mapping = esdm_feel::parse_mapping(text).map_err(|e| e.to_string())?;
-    let allowed: Vec<&str> = event.fields.iter().map(|f| f.name.as_str()).collect();
-    let types: Vec<(&str, &str)> = event.fields.iter().map(|f| (f.name.as_str(), f.json_type.as_str())).collect();
-    esdm_feel::validate_mapping(&mapping, &allowed, &types).map_err(|e| e.errors.join("; "))?;
+    let mut mapping = esdm_feel::parse_mapping(text).map_err(|e| e.to_string())?;
+    let errors = esdm_feel::check_mapping(&mut mapping, &names_of(event), &esdm_feel::Names::default());
+    if !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
     let scope = |name: &str| -> Option<Binding> {
         event.field(name).map(|f| Binding::new(format!("p[{}]", rust_string(&key(&f.name))), feel_type(f), false))
     };

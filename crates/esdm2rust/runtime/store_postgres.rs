@@ -1,131 +1,395 @@
 //! The event store on PostgreSQL: one `eventstore` table, where `id` is the global order and
 //! `playhead` the per-subject version that a unique constraint guards.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Once};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use futures::Stream;
-use serde_json::{Value, json};
-use sqlx::postgres::{PgListener, PgPool, PgPoolOptions, PgRow};
+use serde_json::{Map, Value, json};
+use sqlx::postgres::{PgConnectOptions, PgConnection, PgListener, PgPoolOptions, PgRow};
 use sqlx::types::Json;
-use sqlx::{PgConnection, Postgres, QueryBuilder, Row};
-use tokio::sync::watch;
+use sqlx::{Connection, Row};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 use crate::error::ApiError;
 use crate::failure::Failure;
 
-const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS eventstore (
-    id             BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    subject        TEXT        NOT NULL,
-    playhead       BIGINT      NOT NULL,
-    type           TEXT        NOT NULL,
-    source         TEXT        NOT NULL,
-    correlation_id TEXT        NOT NULL,
-    payload        JSONB       NOT NULL,
-    recorded_on    TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
-    causation_id   TEXT,
+const CREATE_TABLE: &str = "CREATE TABLE IF NOT EXISTS eventstore (
+    id               BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    subject          TEXT        NOT NULL,
+    playhead         BIGINT      NOT NULL,
+    type             TEXT        NOT NULL,
+    source           TEXT        NOT NULL,
+    correlation_id   TEXT,
+    payload          JSONB       NOT NULL,
+    recorded_on      TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    causation_id     TEXT,
+    predecessor_hash TEXT,
+    hash             TEXT,
+    hash_version     INTEGER,
     CONSTRAINT eventstore_subject_playhead UNIQUE (subject, playhead)
-);
-ALTER TABLE eventstore ADD COLUMN IF NOT EXISTS causation_id TEXT;
-CREATE INDEX IF NOT EXISTS eventstore_type_idx ON eventstore (type, id);
-CREATE OR REPLACE FUNCTION eventstore_append(
-    p_lock BIGINT, p_subjects TEXT[], p_heads BIGINT[], p_subject TEXT, p_events JSONB,
-    p_source TEXT, p_correlation TEXT, p_origin TEXT
-) RETURNS VOID LANGUAGE plpgsql VOLATILE AS $$
+)";
+const OWN_COLUMNS: [&str; 8] = ["id", "subject", "playhead", "type", "source", "correlation_id", "payload", "recorded_on"];
+/// Columns that tables of earlier releases lack.
+const ADDED_COLUMNS: [(&str, &str); 4] = [("causation_id", "TEXT"), ("predecessor_hash", "TEXT"), ("hash", "TEXT"), ("hash_version", "INTEGER")];
+
+/// The log's own indexes: name, the definition from `USING` on as `pg_indexes` shows it, and the statement where one makes it.
+const INDEXES: [(&str, &str, Option<&str>); 3] = [
+    ("eventstore_subject_playhead", "USING btree (subject, playhead)", None),
+    ("eventstore_type_idx", "USING btree (type, id)", Some("CREATE INDEX IF NOT EXISTS eventstore_type_idx ON eventstore (type, id)")),
+    ("eventstore_payload", "USING gin (payload jsonb_path_ops)", Some("CREATE INDEX IF NOT EXISTS eventstore_payload ON eventstore USING gin (payload jsonb_path_ops)")),
+];
+
+/// The one formula of the chain, version 1: the trigger writes with it, `verify` reads with it.
+macro_rules! hash_of {
+    ($row:literal) => {
+        concat!(
+            "encode(sha256(convert_to(jsonb_build_array(", $row, ".predecessor_hash, ", $row, ".id, ", $row, ".subject, ", $row, ".type, ",
+            $row, ".source, ", $row, ".correlation_id, ", $row, ".causation_id, ", $row, ".payload, to_char(", $row,
+            ".recorded_on AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'))::text, 'UTF8')), 'hex')"
+        )
+    };
+}
+
+/// The triggers of a table fire in the order of their names: the one of an older release, made again when
+/// that release boots, sorts before this one, so this one writes last.
+const TRIGGER: &str = "eventstore_hash_chain_v1";
+const OLDER_TRIGGER: &str = "eventstore_hash_chain";
+
+/// Name, arguments with the result, body. Each release calls the functions of its own version, so a changed
+/// body needs a new version in its name.
+const FUNCTIONS: [(&str, &str, &str); 3] = [
+    (
+        TRIGGER,
+        "() RETURNS trigger",
+        concat!(
+            "
+BEGIN
+    SELECT hash INTO NEW.predecessor_hash FROM eventstore WHERE id < NEW.id ORDER BY id DESC LIMIT 1;
+    NEW.predecessor_hash := COALESCE(NEW.predecessor_hash, repeat('0', 64));
+    NEW.recorded_on := COALESCE(NEW.recorded_on, clock_timestamp());
+    NEW.hash_version := 1;
+    NEW.hash := ",
+            hash_of!("NEW"),
+            ";
+    RETURN NEW;
+END "
+        ),
+    ),
+    (
+        "eventstore_append_v1",
+        "(item JSONB) RETURNS VOID",
+        "
 DECLARE
+    p JSONB;
     head BIGINT;
 BEGIN
-    -- Each statement below takes a fresh snapshot, so it sees what committed while we waited.
-    PERFORM pg_advisory_xact_lock(p_lock);
-    FOR i IN 1 .. COALESCE(array_length(p_subjects, 1), 0) LOOP
-        SELECT COALESCE(MAX(playhead), 0) INTO head FROM eventstore WHERE subject = p_subjects[i];
-        IF head <> p_heads[i] THEN
-            RAISE EXCEPTION USING ERRCODE = 'ES409', MESSAGE = 'PRECONDITION_FAILED', DETAIL = p_subjects[i];
+    FOR p IN SELECT * FROM jsonb_array_elements(item -> 'preconditions') LOOP
+        IF p ? 'playhead' THEN
+            SELECT COALESCE(MAX(playhead), 0) INTO head FROM eventstore WHERE subject = p ->> 'subject';
+            IF head <> (p ->> 'playhead')::BIGINT THEN
+                RAISE EXCEPTION USING ERRCODE = 'ES409', MESSAGE = format('subject %s is at %s, not at %s', p ->> 'subject', head, p ->> 'playhead');
+            END IF;
+        ELSIF EXISTS (
+            SELECT 1 FROM eventstore s, jsonb_array_elements(p -> 'clauses') c
+            WHERE s.id > (p ->> 'after')::BIGINT AND s.type = c ->> 'type' AND s.payload @> (c -> 'data')
+        ) THEN
+            RAISE EXCEPTION USING ERRCODE = 'ES409', MESSAGE = format('a consistency boundary moved on after %s', p ->> 'after');
         END IF;
     END LOOP;
-    SELECT COALESCE(MAX(playhead), 0) INTO head FROM eventstore WHERE subject = p_subject;
+    SELECT COALESCE(MAX(playhead), 0) INTO head FROM eventstore WHERE subject = item ->> 'subject';
     INSERT INTO eventstore (subject, playhead, type, source, correlation_id, payload, causation_id)
-        SELECT p_subject, head + e.n, e.event ->> 'type', p_source, p_correlation, e.event -> 'payload', e.event ->> 'causation'
-        FROM jsonb_array_elements(p_events) WITH ORDINALITY AS e(event, n)
+        SELECT item ->> 'subject', head + e.n, e.event ->> 'type', item ->> 'source', item ->> 'correlation', e.event -> 'payload', item ->> 'causation'
+        FROM jsonb_array_elements(item -> 'events') WITH ORDINALITY AS e(event, n)
         ORDER BY e.n;
-    PERFORM pg_notify('eventstore', p_origin);
-END $$;
--- Group commit: appends that queued while the last commit ran share one transaction and one WAL
--- flush. Each runs in its own subtransaction, so a refused one leaves the others in.
-CREATE OR REPLACE FUNCTION eventstore_append_batch(items JSONB, lock_key BIGINT) RETURNS JSONB LANGUAGE plpgsql VOLATILE AS $$
+    PERFORM pg_notify('eventstore', item ->> 'origin');
+END ",
+    ),
+    (
+        // Appends that queued while the last commit ran share one transaction and one WAL flush. Each has
+        // a subtransaction of its own, so a refused one leaves the others in.
+        "eventstore_append_batch_v1",
+        "(items JSONB, lock_key BIGINT) RETURNS JSONB",
+        "
 DECLARE
     item JSONB;
     results JSONB := '[]'::jsonb;
-    detail TEXT;
 BEGIN
     PERFORM pg_advisory_xact_lock(lock_key);
     FOR item IN SELECT * FROM jsonb_array_elements(items) LOOP
         BEGIN
-            PERFORM eventstore_append(
-                lock_key,
-                ARRAY(SELECT jsonb_array_elements_text(item -> 'subjects')),
-                ARRAY(SELECT jsonb_array_elements_text(item -> 'heads')::BIGINT),
-                item ->> 'subject', item -> 'events', item ->> 'source', item ->> 'correlation', item ->> 'origin'
-            );
+            PERFORM eventstore_append_v1(item);
             results := results || jsonb_build_array(NULL::jsonb);
         EXCEPTION WHEN OTHERS THEN
-            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
-            results := results || jsonb_build_array(jsonb_build_object('state', SQLSTATE, 'message', SQLERRM, 'detail', detail));
+            results := results || jsonb_build_array(jsonb_build_object('state', SQLSTATE, 'message', SQLERRM));
         END;
     END LOOP;
     RETURN results;
-END $$;
-";
+END ",
+    ),
+];
 
-/// One autocommit statement: lock, playhead checks, every insert and the notify run in the server.
-const APPEND: &str = "SELECT eventstore_append($1, $2, $3, $4, $5, $6, $7, $8)";
-/// Up to `APPEND_BATCH` appends in one transaction, each with its own result.
-const APPEND_BATCH_CALL: &str = "SELECT eventstore_append_batch($1, $2)";
-/// Appends one group commit takes; one batch is in flight, the next forms while it commits.
+/// What the database holds of the schema, read without a lock on the table.
+const CATALOG: &str = "
+WITH store AS (SELECT to_regclass(quote_ident(current_schema()) || '.eventstore')::oid AS oid),
+fields AS (SELECT a.attname, a.attnotnull FROM pg_attribute a, store WHERE a.attrelid = store.oid AND a.attnum > 0 AND NOT a.attisdropped)
+SELECT jsonb_build_object(
+    'present', (SELECT oid IS NOT NULL FROM store),
+    'columns', (SELECT COALESCE(jsonb_object_agg(attname, attnotnull), '{}') FROM fields),
+    'triggers', (SELECT COALESCE(jsonb_agg(t.tgname), '[]') FROM pg_trigger t, store WHERE t.tgrelid = store.oid AND NOT t.tgisinternal),
+    'functions', (SELECT COALESCE(jsonb_object_agg(p.proname, p.prosrc), '{}') FROM pg_proc p
+        WHERE p.pronamespace = current_schema()::regnamespace AND p.proname LIKE 'eventstore%'),
+    'indexes', (SELECT COALESCE(jsonb_object_agg(indexname, jsonb_build_array(tablename, indexdef)), '{}') FROM pg_indexes
+        WHERE schemaname = current_schema() AND indexname LIKE 'eventstore%')
+)";
+
+#[derive(Debug, serde::Deserialize)]
+pub struct Catalog {
+    present: bool,
+    /// Each column and whether it is NOT NULL.
+    columns: HashMap<String, bool>,
+    triggers: Vec<String>,
+    functions: HashMap<String, String>,
+    /// Each index with its table and its definition.
+    indexes: HashMap<String, (String, String)>,
+}
+
+impl Catalog {
+    /// What no schema statement mends: a table or an index of the name that is not the event store's.
+    fn problems(&self) -> Vec<String> {
+        let mut problems = Vec::new();
+        for (name, shape, made) in INDEXES {
+            match self.indexes.get(name) {
+                Some((table, definition)) if table != "eventstore" || !definition.ends_with(shape) => {
+                    problems.push(format!("index {name} is not the event store's: {definition}"));
+                }
+                None if self.present && made.is_none() => problems.push(format!("index {name} is missing")),
+                _ => {}
+            }
+        }
+        if self.present {
+            let lacking: Vec<&str> = OWN_COLUMNS.into_iter().filter(|name| !self.columns.contains_key(*name)).collect();
+            if !lacking.is_empty() {
+                problems.push(format!("table eventstore has no column {}", lacking.join(", ")));
+            }
+        }
+        problems
+    }
+
+    /// The statements from here to this release, each harmless when another process was first.
+    fn missing(&self) -> Vec<String> {
+        let mut statements = Vec::new();
+        if self.present {
+            let mut changes: Vec<String> =
+                ADDED_COLUMNS.into_iter().filter(|(name, _)| !self.columns.contains_key(*name)).map(|(name, ty)| format!("ADD COLUMN IF NOT EXISTS {name} {ty}")).collect();
+            if self.columns.get("correlation_id") == Some(&true) {
+                changes.push("ALTER COLUMN correlation_id DROP NOT NULL".to_owned());
+            }
+            if !changes.is_empty() {
+                statements.push(format!("ALTER TABLE eventstore {}", changes.join(", ")));
+            }
+        } else {
+            statements.push(CREATE_TABLE.to_owned());
+        }
+        statements.extend(INDEXES.iter().filter(|(name, ..)| !self.indexes.contains_key(*name)).filter_map(|(_, _, made)| made.map(str::to_owned)));
+        for (name, head, body) in FUNCTIONS {
+            if self.functions.get(name).map(String::as_str) != Some(body) {
+                statements.push(format!("CREATE OR REPLACE FUNCTION {name}{head} AS $${body}$$ LANGUAGE plpgsql"));
+            }
+        }
+        if !self.triggers.iter().any(|t| t == TRIGGER) {
+            statements.push(format!("CREATE OR REPLACE TRIGGER {TRIGGER} BEFORE INSERT ON eventstore FOR EACH ROW EXECUTE FUNCTION {TRIGGER}()"));
+        }
+        if self.triggers.iter().any(|t| t == OLDER_TRIGGER) {
+            statements.push(format!("DROP TRIGGER IF EXISTS {OLDER_TRIGGER} ON eventstore"));
+        }
+        statements
+    }
+}
+
+/// One page of the chain: its rows, its last id and hash, the first bad row and the rows that count.
+const VERIFY: &str = concat!(
+    "
+WITH page AS (SELECT id, subject, type, source, correlation_id, causation_id, payload, recorded_on, predecessor_hash, hash, hash_version FROM eventstore WHERE id > $1 AND id <= $2 ORDER BY id LIMIT $5),
+chain AS (
+    SELECT id, hash, $4 OR COALESCE(bool_or(hash_version = 1) OVER (ORDER BY id), false) AS sealed,
+        hash_version IS DISTINCT FROM 1 OR hash IS DISTINCT FROM ",
+    hash_of!("page"),
+    "
+        OR predecessor_hash IS DISTINCT FROM COALESCE(lag(hash, 1, $3) OVER (ORDER BY id), repeat('0', 64)) AS bad
+    FROM page
+)
+SELECT count(*), COALESCE(max(id), 0), (array_agg(hash ORDER BY id DESC))[1], min(id) FILTER (WHERE sealed AND bad), count(*) FILTER (WHERE sealed) FROM chain"
+);
+
+/// Up to `APPEND_BATCH` appends in one transaction and one round trip, each with its own result.
+const APPEND: &str = "SELECT eventstore_append_batch_v1($1, $2)";
+/// Appends one group commit takes; PostgreSQL keeps 64 subtransactions per transaction in memory.
 pub const APPEND_BATCH: usize = 32;
-/// Connections for commands and queries, and the feeds' own.
-const PG_POOL: u32 = 10;
-/// The SQLSTATE `eventstore_append` raises when a playhead precondition fails.
+/// The SQLSTATE `eventstore_append_v1` raises when a precondition does not hold.
 const PRECONDITION_FAILED: &str = "ES409";
 
 /// Every append takes this lock, so ids commit in order: a feed reading `id > cursor` never skips
-/// a row that commits late, and a boundary check sees every committed event.
-const APPEND_LOCK: i64 = 4711;
+/// a row that commits late, and the hash chain stays one line.
+pub const APPEND_LOCK: i64 = 4711;
 /// Boots of several processes create the schema one at a time.
-const SCHEMA_LOCK: i64 = 4712;
+pub const SCHEMA_LOCK: i64 = 4712;
+/// A schema statement that waits for a table holds up every statement behind it, so it gives up early.
+pub const SCHEMA_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+/// The server ends a transaction that is idle this long, so a process that stands still cannot keep the append lock.
+pub const IDLE_TRANSACTION: Duration = Duration::from_secs(5);
+/// Rows of one read of `verify`.
+pub const VERIFY_PAGE: i64 = 5_000;
 const COLUMNS: &str = "id, subject, playhead, type, correlation_id, payload, recorded_on, causation_id";
-const BATCH: i64 = 100;
+pub const FEED_PAGE: i64 = 100;
+/// A page ends with the event that brings its payloads to this size, so a log of large events never fills the memory.
+pub const FEED_PAGE_BYTES: i64 = 8_388_608;
+/// An open feed has read its first page already.
+pub const SETTLES: Duration = Duration::ZERO;
 /// A feed polls this often when no notification arrives, e.g. after a lost listener connection.
-const POLL: Duration = Duration::from_secs(2);
+pub const POLL: Duration = Duration::from_secs(2);
+/// Connections of commands and queries; one of them is the append queue's own.
+pub const PG_POOL: u32 = 10;
 /// Connections of the feeds' own pool, so a busy feed never takes a request's connection.
-const FEED_CONNECTIONS: u32 = 3;
+pub const FEED_CONNECTIONS: u32 = 3;
 /// A read that gets no answer in time is an outage, so nothing waits unseen for a gone store.
-const READ_DEADLINE: Duration = Duration::from_secs(10);
-/// An append (with its boundary reads and its wait for the append lock) gets twice that.
-const WRITE_DEADLINE: Duration = Duration::from_secs(20);
+pub const READ_DEADLINE: Duration = Duration::from_secs(10);
+/// An append, with its wait for the append lock, gets twice that.
+pub const WRITE_DEADLINE: Duration = Duration::from_secs(20);
 /// A connection that is not handed out in time fails below the read deadline, so a refused
 /// credential surfaces as itself, never as a timed-out read.
-const PG_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+pub const PG_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// A connection that was idle for longer is asked whether it still lives before it is used.
+const TRUSTED_FOR: Duration = Duration::from_secs(1);
+/// And one that was idle for so long is opened anew: a firewall may have dropped it without a word.
+const IDLE_FOR: Duration = Duration::from_secs(600);
 
-/// `call` under `deadline`; no answer in time is a transient I/O failure, like a dropped connection.
-async fn within<T>(deadline: Duration, call: impl Future<Output = Result<T, sqlx::Error>>) -> Result<T, sqlx::Error> {
-    match tokio::time::timeout(deadline, call).await {
-        Ok(answer) => answer,
-        Err(_) => Err(no_answer(deadline)),
+/// The connections of one kind to the server. A statement the app has given up may still run there: its connection keeps
+/// its place until the server has ended it, so a blocked server never sees more connections than there are places.
+#[derive(Clone)]
+struct Lines {
+    options: PgConnectOptions,
+    places: Arc<Semaphore>,
+    idle: Arc<Mutex<Vec<Line>>>,
+    /// After this time the server ends a statement itself.
+    statements: Duration,
+    /// Connections that are older than the newest silent or read-only one are replaced, those of the other kinds too.
+    age: Arc<AtomicU64>,
+}
+
+struct Line {
+    connection: PgConnection,
+    age: u64,
+    used: Instant,
+}
+
+/// A connection in use, with its place.
+struct Lent<'a> {
+    lines: &'a Lines,
+    line: Option<Line>,
+    place: Option<OwnedSemaphorePermit>,
+    whole: bool,
+}
+
+impl Lines {
+    fn new(options: &PgConnectOptions, places: u32, statements: Duration, age: &Arc<AtomicU64>) -> Self {
+        let options = options.clone().options([("statement_timeout", statements.as_millis().to_string())]);
+        Self { options, places: Arc::new(Semaphore::new(places as usize)), idle: Arc::default(), statements, age: age.clone() }
     }
+
+    fn idle(&self) -> std::sync::MutexGuard<'_, Vec<Line>> {
+        self.idle.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Every connection that is open now is replaced before its next use.
+    fn replace(&self) {
+        self.age.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// A connection of its own place: one that is idle and lives, or a new one.
+    async fn lend(&self) -> Result<Lent<'_>, sqlx::Error> {
+        let place = self.places.clone().acquire_owned().await.map_err(|_| sqlx::Error::PoolClosed)?;
+        loop {
+            let Some(mut line) = self.idle().pop() else { break };
+            if line.age != self.age.load(Ordering::SeqCst) || line.used.elapsed() > IDLE_FOR {
+                continue;
+            }
+            if line.used.elapsed() > TRUSTED_FOR {
+                match tokio::time::timeout(PG_CONNECT_TIMEOUT, line.connection.ping()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => continue,
+                    Err(_) => {
+                        self.replace();
+                        continue;
+                    }
+                }
+            }
+            return Ok(Lent { lines: self, line: Some(line), place: Some(place), whole: false });
+        }
+        let age = self.age.load(Ordering::SeqCst);
+        let connection = tokio::time::timeout(PG_CONNECT_TIMEOUT, PgConnection::connect_with(&self.options)).await.unwrap_or_else(|_| Err(no_answer(PG_CONNECT_TIMEOUT)))?;
+        Ok(Lent { lines: self, line: Some(Line { connection, age, used: Instant::now() }), place: Some(place), whole: false })
+    }
+}
+
+impl Lent<'_> {
+    /// One statement. An error the server told leaves the connection in order; after any other one nobody knows.
+    async fn call<T>(&mut self, call: impl AsyncFnOnce(&mut PgConnection) -> Result<T, sqlx::Error>) -> Result<T, sqlx::Error> {
+        let line = self.line.as_mut().expect("held until the drop");
+        line.used = Instant::now();
+        let answer = call(&mut line.connection).await;
+        self.whole = match &answer {
+            Ok(_) => true,
+            Err(sqlx::Error::Database(error)) => error.code().as_deref() != Some(READ_ONLY),
+            Err(_) => {
+                // The connection is gone, and with it its statement.
+                self.line = None;
+                return answer;
+            }
+        };
+        if !self.whole {
+            self.lines.replace();
+        }
+        answer
+    }
+}
+
+impl Drop for Lent<'_> {
+    fn drop(&mut self) {
+        let (Some(mut line), place) = (self.line.take(), self.place.take()) else { return };
+        if self.whole {
+            line.used = Instant::now();
+            self.lines.idle().push(line);
+            return;
+        }
+        // Given up while its statement ran: the place is free again once the server answered or has ended it itself.
+        let over = (line.used + self.lines.statements + Duration::from_secs(1)).saturating_duration_since(Instant::now());
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let _ = tokio::time::timeout(over, line.connection.ping()).await;
+                drop((line, place));
+            });
+        }
+    }
+}
+
+/// One statement on a connection of its own, both under `deadline`; no answer in time is an outage, and a call that
+/// found no free place until then was never sent.
+async fn within<T>(lines: &Lines, deadline: Duration, call: impl AsyncFnOnce(&mut PgConnection) -> Result<T, sqlx::Error>) -> Result<T, sqlx::Error> {
+    let over = tokio::time::Instant::now() + deadline;
+    let mut lent = tokio::time::timeout_at(over, lines.lend()).await.unwrap_or_else(|_| Err(no_answer(deadline)))?;
+    tokio::time::timeout_at(over, lent.call(call)).await.unwrap_or_else(|_| {
+        lines.replace();
+        Err(no_answer(deadline))
+    })
 }
 
 fn no_answer(deadline: Duration) -> sqlx::Error {
     sqlx::Error::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("the event store gave no answer within {} s", deadline.as_secs())))
-}
-
-/// A pool whose connections are handed out within `PG_CONNECT_TIMEOUT`.
-fn pool_options(connections: u32) -> PgPoolOptions {
-    PgPoolOptions::new().max_connections(connections).acquire_timeout(PG_CONNECT_TIMEOUT)
 }
 
 /// The ordered feed of every event after a cursor, as projections, policies and managers follow it.
@@ -142,9 +406,18 @@ pub struct Event {
     data: Value,
     time: DateTime<Utc>,
     playhead: i64,
+    /// Empty in the rows of older releases, and where nobody asked for it.
+    hash: String,
+    bytes: usize,
 }
 
 impl Event {
+    #[cfg(test)]
+    #[allow(dead_code, reason = "only tests of a projection make an event of their own")]
+    pub fn at(position: i64, ty: &str, subject: &str, payload: Value) -> Self {
+        Self { position, id: position.to_string(), subject: subject.to_owned(), ty: ty.to_owned(), data: json!({ "payload": payload }), time: Utc::now(), playhead: 1, hash: String::new(), bytes: 0 }
+    }
+
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -165,11 +438,17 @@ impl Event {
         &self.time
     }
 
+    pub fn hash(&self) -> &str {
+        &self.hash
+    }
+
     fn from_row(row: &PgRow) -> Result<Self, sqlx::Error> {
         let position: i64 = row.try_get("id")?;
         let Json(payload): Json<Value> = row.try_get("payload")?;
-        let correlation_id: String = row.try_get("correlation_id")?;
-        let mut meta = json!({ "correlationid": correlation_id });
+        let mut meta = json!({});
+        if let Some(correlation) = row.try_get::<Option<String>, _>("correlation_id")? {
+            meta["correlationid"] = json!(correlation);
+        }
         if let Some(causation) = row.try_get::<Option<String>, _>("causation_id")? {
             meta["causationid"] = json!(causation);
         }
@@ -181,8 +460,15 @@ impl Event {
             data: json!({ "payload": payload, "nimbusMeta": meta }),
             time: row.try_get("recorded_on")?,
             playhead: row.try_get("playhead")?,
+            hash: String::new(),
+            bytes: 0,
         })
     }
+}
+
+/// The bytes of an event's payload, as the store counted them.
+pub fn payload_bytes(event: &Event) -> usize {
+    event.bytes
 }
 
 /// The events of one subject, oldest first, plus the concurrency token: the subject's playhead.
@@ -193,38 +479,37 @@ pub struct Loaded<E> {
     pub causations: Vec<String>,
 }
 
-/// What an append requires of the store, checked inside its transaction.
+/// What an append requires of the store, checked inside its transaction under the append lock.
+#[derive(Debug, Clone, PartialEq)]
 pub enum Precondition {
-    Pristine(String),
-    OnPlayhead(String, i64),
-    #[allow(dead_code, reason = "only consistency boundaries guard an append")]
-    Guarded(Box<dyn Guard>),
+    /// The subject has this many events.
+    Playhead(String, i64),
+    /// No event any of the clauses names was stored after the position (a consistency boundary).
+    #[allow(dead_code, reason = "only consistency boundaries ask for it")]
+    Unchanged { clauses: Vec<Clause>, after: i64 },
 }
 
-/// A check over stored events that must hold when the append commits (a consistency boundary).
-pub trait Guard: Send + Sync {
-    /// The `WHERE` condition over `eventstore` that selects the events the check reads.
-    fn select(&self, query: &mut QueryBuilder<'static, Postgres>);
-    fn judge(&self, stored: &[(String, Value)]) -> Result<(), ApiError>;
-}
-
-/// M1 `query`: the events a boundary's selector finds, oldest first, as `(type, payload)`; read
-/// inside the append's transaction, under the append lock.
-async fn query(tx: &mut sqlx::Transaction<'_, Postgres>, guard: &dyn Guard) -> Result<Vec<(String, Value)>, sqlx::Error> {
-    let mut query = QueryBuilder::new("SELECT type, payload FROM eventstore WHERE ");
-    guard.select(&mut query);
-    query.push(" ORDER BY id");
-    let mut stored = Vec::new();
-    for row in query.build().fetch_all(&mut **tx).await? {
-        let Json(payload): Json<Value> = row.try_get("payload")?;
-        stored.push((row.try_get("type")?, payload));
+impl Precondition {
+    fn json(&self) -> Value {
+        match self {
+            Self::Playhead(subject, playhead) => json!({ "subject": subject, "playhead": playhead }),
+            Self::Unchanged { clauses, after } => json!({ "clauses": clauses, "after": after }),
+        }
     }
-    Ok(stored)
+}
+
+/// Events of one type whose payload holds these fields.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Clause {
+    #[serde(rename = "type")]
+    pub ty: &'static str,
+    pub data: Map<String, Value>,
 }
 
 #[derive(Debug)]
 pub enum AppendError {
-    PreconditionFailed,
+    /// A lost race; the text names the precondition that did not hold.
+    PreconditionFailed(String),
     Refused(ApiError),
     Store(sqlx::Error),
 }
@@ -244,7 +529,12 @@ impl From<sqlx::Error> for ApiError {
 
 /// M1 `classify`: an outage reconnects for as long as it takes, anything else counts towards the halt.
 pub fn classify(error: &sqlx::Error) -> Failure {
-    Failure { transient: transient(error), misconfigured: misconfigured(error), not_wired: false, message: crate::error::chain(error) }
+    Failure::of_store(transient(error), misconfigured(error), crate::error::chain(error))
+}
+
+/// What the store says of one link of a cause chain, when it is an error of the store.
+pub fn known(link: &(dyn std::error::Error + 'static)) -> Option<Failure> {
+    link.downcast_ref::<sqlx::Error>().map(classify)
 }
 
 /// Whether the server could not be reached, dropped the connection or asked for a retry.
@@ -257,16 +547,19 @@ fn transient(error: &sqlx::Error) -> bool {
     }
 }
 
-/// Class 08 (connection) but a protocol violation, 57P01 to 57P03 (going down or starting), 53300 (too many
-/// connections), 40001 and 40P01 (a lost transaction).
+/// The server takes no writes: it is a replica, or a primary that another one has replaced.
+const READ_ONLY: &str = "25006";
+
+/// Class 08 (connection) but a protocol violation, 57P01 to 57P03 (going down or starting), 53100 to 53300 (full),
+/// 40001 and 40P01 (a lost transaction), 55P03, 25P03 and 57014 (it took too long), and a server that takes no writes.
 fn transient_state(code: &str) -> bool {
-    (code.starts_with("08") && code != "08P01") || matches!(code, "57P01" | "57P02" | "57P03" | "53300" | "40001" | "40P01")
+    (code.starts_with("08") && code != "08P01") || matches!(code, "57P01" | "57P02" | "57P03" | "53100" | "53200" | "53300" | "40001" | "40P01" | "55P03" | "25P03" | "57014" | READ_ONLY)
 }
 
-/// Class 28 (credentials), a missing database or table, and 42P07 / 42710: the schema already holds a table,
+/// Class 28 (credentials), a missing database, table, column or privilege, and 42P07 / 42710: the schema already holds a table,
 /// index or object of a name the app's schema creates.
 fn misconfigured_state(code: &str) -> bool {
-    code.starts_with("28") || matches!(code, "3D000" | "42P01" | "42P07" | "42710")
+    code.starts_with("28") || matches!(code, "3D000" | "42P01" | "42703" | "42501" | "42P07" | "42710")
 }
 
 /// A refusal of the app's own settings (D4): credentials (28xxx), the database (3D000), the schema (42P01).
@@ -278,146 +571,240 @@ fn misconfigured(error: &sqlx::Error) -> bool {
     }
 }
 
-/// One plain append waiting for its group commit, and where its result goes.
+/// What the server said of one append of a batch, as the error it is when the append runs alone.
+#[derive(Debug, serde::Deserialize)]
+struct Refusal {
+    state: String,
+    message: String,
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({})", self.message, self.state)
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+impl sqlx::error::DatabaseError for Refusal {
+    fn message(&self) -> &str {
+        &self.message
+    }
+
+    fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+        Some(self.state.as_str().into())
+    }
+
+    fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+        self
+    }
+
+    fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+        self
+    }
+
+    fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+        self
+    }
+
+    fn kind(&self) -> sqlx::error::ErrorKind {
+        sqlx::error::ErrorKind::Other
+    }
+}
+
+/// One append waiting for its group commit, and where its result goes.
 struct Queued {
     item: Value,
+    /// Its caller has given up by then, so it is not sent any more.
+    over: tokio::time::Instant,
     done: tokio::sync::oneshot::Sender<Result<(), AppendError>>,
 }
 
-/// M1 `AppendQueue` (group commit): one queue per process; a drain takes up to `APPEND_BATCH`
-/// waiting appends into one transaction and one store call; the next drain starts after the commit.
-#[derive(Clone)]
+impl Queued {
+    fn is_wanted(&self) -> bool {
+        self.over > tokio::time::Instant::now() && !self.done.is_closed()
+    }
+}
+
+/// M1 `AppendQueue` (group commit): one queue per process and one batch in flight; whatever queues meanwhile goes into the next.
 struct AppendQueue {
-    queued: tokio::sync::mpsc::UnboundedSender<Queued>,
+    /// One connection, kept from batch to batch, so an append is one round trip.
+    lines: Lines,
 }
 
 impl AppendQueue {
-    fn start(pool: PgPool) -> Self {
+    fn start(lines: Lines) -> tokio::sync::mpsc::UnboundedSender<Queued> {
         let (queued, mut waiting) = tokio::sync::mpsc::unbounded_channel::<Queued>();
+        let queue = Self { lines };
+        let appending = async move {
+            let mut batch = Vec::with_capacity(APPEND_BATCH);
+            while waiting.recv_many(&mut batch, APPEND_BATCH).await > 0 {
+                queue.commit(std::mem::take(&mut batch)).await;
+            }
+        };
         tokio::spawn(async move {
-            while let Some(first) = waiting.recv().await {
-                let mut batch = vec![first];
-                while batch.len() < APPEND_BATCH {
-                    match waiting.try_recv() {
-                        Ok(next) => batch.push(next),
-                        Err(_) => break,
-                    }
-                }
-                drain(&pool, batch).await;
+            // No command can be stored without the queue, so the process does not go on without it.
+            if let Err(panic) = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(appending)).await {
+                tracing::error!(critical = true, error = %Failure::panicked(panic).message, "the append queue ended, and the process with it");
+                std::process::exit(1);
             }
         });
-        Self { queued }
+        queued
     }
 
-    async fn enqueue(&self, item: Value) -> Result<(), AppendError> {
-        let (done, result) = tokio::sync::oneshot::channel();
-        self.queued.send(Queued { item, done }).map_err(|_| AppendError::Store(sqlx::Error::PoolClosed))?;
-        result.await.unwrap_or(Err(AppendError::Store(sqlx::Error::PoolClosed)))
+    async fn commit(&self, batch: Vec<Queued>) {
+        // Halves of a batch the server refused as a whole: a payload it cannot read fails alone, and few commits more are made.
+        let mut left = vec![batch];
+        while let Some(mut batch) = left.pop() {
+            match self.call(&mut batch).await {
+                Ok(results) => {
+                    for (queued, result) in batch.into_iter().zip(results) {
+                        let _ = queued.done.send(result.map_or(Ok(()), |refusal| Err(refused(refusal))));
+                    }
+                }
+                // After a lost answer nobody knows whether the batch is stored: sent again, it would refuse itself.
+                Err(error) if batch.len() <= 1 || transient(&error) => {
+                    for queued in batch {
+                        let _ = queued.done.send(Err(AppendError::Store(again(&error))));
+                    }
+                }
+                Err(_) => {
+                    let behind = batch.split_off(batch.len() / 2);
+                    left.extend([behind, batch]);
+                }
+            }
+        }
+    }
+
+    /// Sends what is still wanted of the batch once there is a connection for it.
+    async fn call(&self, batch: &mut Vec<Queued>) -> Result<Vec<Option<Refusal>>, sqlx::Error> {
+        let Some(last) = batch.iter().map(|queued| queued.over).max() else { return Ok(Vec::new()) };
+        let mut lent = tokio::time::timeout_at(last, self.lines.lend()).await.unwrap_or_else(|_| Err(no_answer(WRITE_DEADLINE)))?;
+        batch.retain(Queued::is_wanted);
+        if batch.is_empty() {
+            lent.whole = true;
+            return Ok(Vec::new());
+        }
+        let items: Vec<&Value> = batch.iter().map(|queued| &queued.item).collect();
+        let call = lent.call(async |c| sqlx::query_scalar::<_, Json<Vec<Option<Refusal>>>>(APPEND).bind(Json(&items)).bind(APPEND_LOCK).fetch_one(c).await);
+        let Json(results) = tokio::time::timeout(WRITE_DEADLINE, call).await.unwrap_or_else(|_| {
+            self.lines.replace();
+            Err(no_answer(WRITE_DEADLINE))
+        })?;
+        if results.iter().flatten().any(|refusal| refusal.state == READ_ONLY) {
+            self.lines.replace();
+        }
+        if results.len() != items.len() {
+            return Err(sqlx::Error::Protocol(format!("{} appends got {} results", items.len(), results.len())));
+        }
+        Ok(results)
     }
 }
 
-/// One group commit; a statement that fails as a whole is retried item by item, so each append
-/// answers for itself.
-async fn drain(pool: &PgPool, batch: Vec<Queued>) {
-    let items: Vec<&Value> = batch.iter().map(|q| &q.item).collect();
-    let answered = within(WRITE_DEADLINE, sqlx::query_scalar::<_, Json<Vec<Value>>>(APPEND_BATCH_CALL).bind(Json(&items)).bind(APPEND_LOCK).fetch_one(pool)).await;
-    match answered {
-        Ok(Json(results)) if results.len() == batch.len() => {
-            for (queued, result) in batch.into_iter().zip(results) {
-                let _ = queued.done.send(item_result(&result));
-            }
+/// The failure of a whole batch for each of its appends.
+fn again(failure: &sqlx::Error) -> sqlx::Error {
+    match failure {
+        sqlx::Error::Io(error) => sqlx::Error::Io(std::io::Error::new(error.kind(), error.to_string())),
+        sqlx::Error::PoolTimedOut => sqlx::Error::PoolTimedOut,
+        sqlx::Error::PoolClosed => sqlx::Error::PoolClosed,
+        sqlx::Error::WorkerCrashed => sqlx::Error::WorkerCrashed,
+        sqlx::Error::Configuration(error) => sqlx::Error::Configuration(error.to_string().into()),
+        sqlx::Error::Database(error) => {
+            sqlx::Error::Database(Box::new(Refusal { state: error.code().unwrap_or_default().into_owned(), message: error.message().to_owned() }))
         }
-        Ok(_) => {
-            for queued in batch {
-                let _ = queued.done.send(Err(AppendError::Store(sqlx::Error::Protocol("the group commit answered a result per append it did not take".into()))));
-            }
-        }
-        Err(error) if batch.len() == 1 => {
-            let _ = batch.into_iter().next().map(|q| q.done.send(Err(error.into())));
-        }
-        Err(_) => {
-            for queued in batch {
-                Box::pin(drain(pool, vec![queued])).await;
-            }
-        }
+        other => sqlx::Error::Protocol(other.to_string()),
     }
 }
 
-/// One append's answer from the group commit: `null`, or the SQLSTATE and message it failed with.
-fn item_result(result: &Value) -> Result<(), AppendError> {
-    let Some(state) = result["state"].as_str() else { return Ok(()) };
-    if state == PRECONDITION_FAILED || state == "23505" {
-        return Err(AppendError::PreconditionFailed);
+fn refused(refusal: Refusal) -> AppendError {
+    if refusal.state == PRECONDITION_FAILED {
+        return AppendError::PreconditionFailed(refusal.message);
     }
-    let message = result["message"].as_str().unwrap_or_default();
-    Err(AppendError::Store(sqlx::Error::Protocol(format!("{state}: {message}"))))
+    AppendError::Store(sqlx::Error::Database(Box::new(refusal)))
+}
+
+/// What `verify` found (section 9 of the family's contract).
+#[derive(Debug, Default, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Chain {
+    pub intact: bool,
+    pub broken_at: Option<String>,
+    pub checked: i64,
+    pub unchecked: i64,
 }
 
 #[derive(Clone)]
 pub struct Store {
-    pool: PgPool,
-    appends: AppendQueue,
-    feeds: PgPool,
+    options: PgConnectOptions,
+    pool: Lines,
+    feeds: Lines,
+    appends: tokio::sync::mpsc::UnboundedSender<Queued>,
     source: String,
     /// Tags this process's notifications, so its listener skips the appends it woke the feeds for.
     origin: Arc<str>,
     wake: Arc<watch::Sender<u64>>,
+    /// Only a process with feeds listens.
+    listens: Arc<Once>,
 }
 
-/// The log's own indexes: name, unique, and the definition from `USING` on, as `pg_indexes` shows it.
-const LOG_INDEXES: [(&str, bool, &str); 3] = [
-    ("eventstore_pkey", true, "USING btree (id)"),
-    ("eventstore_subject_playhead", true, "USING btree (subject, playhead)"),
-    ("eventstore_type_idx", false, "USING btree (type, id)"),
-];
-
-/// Index names are per schema, so `IF NOT EXISTS` passes over a same-named index of another table
-/// or over other columns; the log's own indexes must be on the log as defined, or the boot ends.
-async fn indexes_in_place(pool: &PgPool) -> Result<(), sqlx::Error> {
-    let found: Vec<(String, String)> =
-        sqlx::query_as("SELECT indexname::text, indexdef FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'eventstore'").fetch_all(pool).await?;
-    let wrong = misplaced_indexes(&found);
-    if wrong.is_empty() {
-        return Ok(());
-    }
-    Err(sqlx::Error::Configuration(format!("the event log lacks its indexes {wrong:?}; an index of that name is on another table or over other columns").into()))
-}
-
-fn misplaced_indexes(found: &[(String, String)]) -> Vec<&'static str> {
-    let holds = |definition: &str, unique: bool, using: &str| definition.starts_with("CREATE UNIQUE INDEX") == unique && definition.ends_with(using);
-    LOG_INDEXES
-        .into_iter()
-        .filter(|(name, unique, using)| !found.iter().any(|(n, definition)| n == name && holds(definition, *unique, using)))
-        .map(|(name, ..)| name)
-        .collect()
+/// An empty password lets in whoever reaches a server that asks for none, so it is a setting nobody meant.
+fn has_password(url: &str) -> bool {
+    let url = url::Url::parse(url).ok();
+    let given = url.as_ref().and_then(|url| url.password().map(str::to_owned).or_else(|| url.query_pairs().find(|(name, _)| name == "password").map(|(_, value)| value.into_owned())));
+    given.or_else(|| std::env::var("PGPASSWORD").ok()).is_some_and(|password| !password.is_empty())
 }
 
 impl Store {
-    /// Connects (waiting for the server to come up), creates the schema and starts the listener
-    /// that wakes the feeds on every append. A setting no later try gets past fails at once (D4).
-    pub async fn connect(url: &str, source: impl Into<String>) -> Result<Self, String> {
-        let options: sqlx::postgres::PgConnectOptions = url.parse().map_err(|e: sqlx::Error| e.to_string())?;
-        crate::app::resolves(options.get_host(), options.get_port()).await?;
-        let pool = crate::app::until_up("event store", || async { pool_options(PG_POOL).connect(url).await.map_err(|e| classify(&e)) }).await?;
-        Self::open(pool, url, source.into()).await.map_err(|e| e.to_string())
+    /// The store at `url`; nothing is called before the first use, `prepare` makes the schema.
+    pub fn at(url: &str, source: impl Into<String>) -> Result<Self, String> {
+        Self::sized(url, source, PG_POOL - 1, FEED_CONNECTIONS)
     }
 
-    async fn open(pool: PgPool, url: &str, source: String) -> Result<Self, sqlx::Error> {
-        let mut tx = pool.begin().await?;
-        sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(SCHEMA_LOCK).execute(&mut *tx).await?;
-        sqlx::raw_sql(SCHEMA).execute(&mut *tx).await?;
-        tx.commit().await?;
-        indexes_in_place(&pool).await?;
-        let feeds = pool_options(FEED_CONNECTIONS).connect_lazy(url)?;
-        let origin: Arc<str> = uuid::Uuid::new_v4().to_string().into();
-        let wake = Arc::new(watch::channel(0).0);
-        tokio::spawn(listen(url.to_owned(), origin.clone(), wake.clone()));
-        let appends = AppendQueue::start(pool.clone());
-        Ok(Self { pool, appends, feeds, source, origin, wake })
+    /// `at` with other numbers of connections the requests and the feeds share.
+    pub fn sized(url: &str, source: impl Into<String>, requests: u32, feeds: u32) -> Result<Self, String> {
+        // With another default of the database a writer would check against a snapshot older than the append lock.
+        let session = [("idle_in_transaction_session_timeout", IDLE_TRANSACTION.as_millis().to_string()), ("default_transaction_isolation", "read\\ committed".to_owned())];
+        let options = url.parse::<PgConnectOptions>().map_err(|e| e.to_string())?.options(session);
+        if !has_password(url) {
+            return Err("DATABASE_URL has an empty password".to_owned());
+        }
+        let age = Arc::default();
+        let [requests, feeds] = [requests, feeds].map(|places| Lines::new(&options, places, READ_DEADLINE, &age));
+        let appends = AppendQueue::start(Lines::new(&options, 1, WRITE_DEADLINE, &age));
+        Ok(Self {
+            options,
+            pool: requests,
+            feeds,
+            appends,
+            source: source.into(),
+            origin: uuid::Uuid::new_v4().to_string().into(),
+            wake: Arc::new(watch::channel(0).0),
+            listens: Arc::new(Once::new()),
+        })
+    }
+
+    /// Both roles make the schema at boot. A complete one is only read: a schema statement would queue
+    /// behind a long reader, and every statement of the app behind that.
+    pub async fn prepare(&self) -> Result<(), Failure> {
+        let Json(have) = within(&self.pool, READ_DEADLINE, async |c| sqlx::query_scalar::<_, Json<Catalog>>(CATALOG).fetch_one(c).await).await.map_err(|e| classify(&e))?;
+        let problems = have.problems();
+        if !problems.is_empty() {
+            return Err(Failure { misconfigured: true, ..Failure::fatal(format!("the PostgreSQL schema: {}", problems.join("; "))) });
+        }
+        let missing = have.missing();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        // One message without parameters is one transaction, so a lost connection leaves nothing half made. An index on a
+        // large table outlasts every deadline: the server completes it, and the next try finds it done.
+        let head = ["SELECT set_config('statement_timeout', '0', true)".to_owned(), format!("SELECT set_config('lock_timeout', '{}', true)", SCHEMA_LOCK_TIMEOUT.as_millis()), format!("SELECT pg_advisory_xact_lock({SCHEMA_LOCK})")];
+        let script = [head.to_vec(), missing].concat().join(";\n");
+        within(&self.pool, WRITE_DEADLINE, async |c| sqlx::raw_sql(&script).execute(c).await).await.map(|_| ()).map_err(|e| classify(&e))
     }
 
     pub async fn load<E: DomainEvent>(&self, subject: &str) -> Result<Loaded<E>, sqlx::Error> {
-        let rows = within(READ_DEADLINE, sqlx::query(&format!("SELECT {COLUMNS} FROM eventstore WHERE subject = $1 ORDER BY playhead")).bind(subject).fetch_all(&self.pool)).await?;
+        let sql = format!("SELECT {COLUMNS} FROM eventstore WHERE subject = $1 ORDER BY playhead");
+        let rows = within(&self.pool, READ_DEADLINE, async |c| sqlx::query(&sql).bind(subject).fetch_all(c).await).await?;
         let mut loaded = Loaded { events: Vec::new(), token: None, causations: Vec::new() };
         for row in &rows {
             let event = Event::from_row(row)?;
@@ -435,13 +822,12 @@ impl Store {
     /// Whether the subject holds any event yet.
     #[allow(dead_code, reason = "only creates a consistency boundary checks ask")]
     pub async fn exists(&self, subject: &str) -> Result<bool, sqlx::Error> {
-        within(READ_DEADLINE, sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM eventstore WHERE subject = $1)").bind(subject).fetch_one(&self.pool)).await
+        within(&self.pool, READ_DEADLINE, async |c| sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM eventstore WHERE subject = $1)").bind(subject).fetch_one(c).await).await
     }
 
-    /// Checks every precondition and appends under the append lock, in one statement unless a
-    /// guard must judge stored events first. New rows continue the subject's playhead.
-    /// `causation` names the reaction that sent the command; it is stored with every event, so a
-    /// replay of the reaction can tell that its effect is already there.
+    /// Checks every precondition and appends, in a batch that other appends may share. New rows
+    /// continue the subject's playhead. `causation` names the reaction that sent the command; it is
+    /// stored with every event, so a replay of the reaction can tell that its effect is already there.
     pub async fn append<E: DomainEvent>(
         &self,
         subject: &str,
@@ -450,99 +836,87 @@ impl Store {
         correlation_id: &str,
         causation: Option<&str>,
     ) -> Result<(), AppendError> {
-        let rows: Vec<Value> = events
-            .iter()
-            .map(|event| {
-                let (ty, payload) = event.written().map_err(AppendError::Refused)?;
-                let row = json!({ "type": ty, "payload": whole_numbers(payload), "causation": causation });
-                crate::otel::event_size(serde_json::to_vec(&row).map_or(0, |bytes| bytes.len()));
-                Ok(row)
-            })
-            .collect::<Result<_, AppendError>>()?;
-        let write = async {
-            match tokio::time::timeout(WRITE_DEADLINE, self.append_now(subject, rows, preconditions, correlation_id)).await {
-                Ok(appended) => appended,
-                Err(_) => Err(no_answer(WRITE_DEADLINE).into()),
-            }
-        };
-        crate::otel::store_call("writeEvents", write).await
-    }
-
-    async fn append_now(&self, subject: &str, rows: Vec<Value>, preconditions: Vec<Precondition>, correlation_id: &str) -> Result<(), AppendError> {
-        if !preconditions.iter().any(|p| matches!(p, Precondition::Guarded(_))) {
-            let (subjects, heads) = expected_heads(&preconditions);
-            let item = json!({ "subjects": subjects, "heads": heads, "subject": subject, "events": rows, "source": self.source, "correlation": correlation_id, "origin": &*self.origin });
-            self.appends.enqueue(item).await?;
-        } else {
-            let mut tx = self.pool.begin().await?;
-            sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(APPEND_LOCK).execute(&mut *tx).await?;
-            for precondition in &preconditions {
-                match precondition {
-                    Precondition::Pristine(on) if playhead(&mut tx, on).await? != 0 => return Err(AppendError::PreconditionFailed),
-                    Precondition::OnPlayhead(on, expected) if playhead(&mut tx, on).await? != *expected => {
-                        return Err(AppendError::PreconditionFailed);
-                    }
-                    Precondition::Guarded(guard) => {
-                        let stored = query(&mut tx, guard.as_ref()).await?;
-                        guard.judge(&stored).map_err(AppendError::Refused)?;
-                    }
-                    _ => {}
-                }
-            }
-            // The lock is re-entrant, so the function's own lock call does not wait on ours.
-            self.insert(&mut *tx, subject, &rows, &[], &[], correlation_id).await?;
-            tx.commit().await?;
+        #[cfg(test)]
+        hook::append_begins(subject).await;
+        let rows = events.iter().map(DomainEvent::written).collect::<Result<Vec<_>, _>>().map_err(AppendError::Refused)?;
+        let rows: Vec<Value> = rows.into_iter().map(|(ty, payload)| json!({ "type": ty, "payload": payload })).collect();
+        for row in &rows {
+            crate::otel::event_size(serde_json::to_vec(row).map_or(0, |bytes| bytes.len()));
         }
+        let item = json!({
+            "preconditions": preconditions.iter().map(Precondition::json).collect::<Vec<_>>(), "events": rows, "subject": subject,
+            "source": self.source, "correlation": correlation_id, "causation": causation, "origin": &*self.origin,
+        });
+        crate::otel::store_call("writeEvents", self.enqueue(item)).await?;
         self.wake.send_modify(|n| *n = n.wrapping_add(1));
         Ok(())
     }
 
-    async fn insert<'c>(
-        &self,
-        executor: impl sqlx::Executor<'c, Database = Postgres>,
-        subject: &str,
-        rows: &[Value],
-        subjects: &[String],
-        heads: &[i64],
-        correlation_id: &str,
-    ) -> Result<(), AppendError> {
-        let appended = sqlx::query(APPEND)
-            .bind(APPEND_LOCK)
-            .bind(subjects)
-            .bind(heads)
-            .bind(subject)
-            .bind(Json(rows))
-            .bind(&self.source)
-            .bind(correlation_id)
-            .bind(&*self.origin)
-            .execute(executor)
-            .await;
-        match appended {
-            Ok(_) => Ok(()),
-            Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some(PRECONDITION_FAILED) || error.is_unique_violation() => {
-                Err(AppendError::PreconditionFailed)
-            }
-            Err(error) => Err(error.into()),
+    async fn enqueue(&self, item: Value) -> Result<(), AppendError> {
+        let (done, result) = tokio::sync::oneshot::channel();
+        let over = tokio::time::Instant::now() + WRITE_DEADLINE;
+        self.appends.send(Queued { item, over, done }).map_err(|_| sqlx::Error::WorkerCrashed)?;
+        match tokio::time::timeout_at(over, result).await {
+            Ok(answered) => answered.unwrap_or(Err(AppendError::Store(sqlx::Error::WorkerCrashed))),
+            Err(_) => Err(AppendError::Store(no_answer(WRITE_DEADLINE))),
         }
     }
 
-    /// One authenticated read of the app's own table.
-    pub async fn check(&self) -> Result<(), Failure> {
-        within(READ_DEADLINE, sqlx::query("SELECT 1 FROM eventstore LIMIT 1").execute(&self.pool)).await.map(|_| ()).map_err(|e| classify(&e))
+    /// M1 `query`: the events a boundary's clauses find, oldest first, as `(type, payload)`.
+    #[allow(dead_code, reason = "only a consistency boundary reads by clauses")]
+    pub async fn query(&self, clauses: &[Clause]) -> Result<Vec<(String, Value)>, sqlx::Error> {
+        let wanted: Vec<String> = (0..clauses.len()).map(|i| format!("(type = ${} AND payload @> ${})", 2 * i + 1, 2 * i + 2)).collect();
+        if wanted.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sql = format!("SELECT type, payload FROM eventstore WHERE {} ORDER BY id", wanted.join(" OR "));
+        let read = clauses.iter().fold(sqlx::query_as::<_, (String, Json<Value>)>(&sql), |q, c| q.bind(c.ty).bind(Json(&c.data)));
+        let rows = within(&self.pool, READ_DEADLINE, async |c| read.fetch_all(c).await).await?;
+        Ok(rows.into_iter().map(|(ty, Json(payload))| (ty, payload)).collect())
     }
 
-    /// The boot check (D4): an authenticated read of the app's own table; `connect` resolved the host.
-    pub async fn probe(&self) -> Result<(), String> {
-        crate::app::until_up("event store", || self.check()).await
+    /// One authenticated read of the app's own table; it makes nothing.
+    pub async fn check(&self) -> Result<(), Failure> {
+        within(&self.pool, READ_DEADLINE, async |c| sqlx::query("SELECT 1 FROM eventstore LIMIT 1").execute(c).await).await.map(|_| ()).map_err(|e| classify(&e))
+    }
+
+    /// The boot check (D4): the host resolves, the schema is in place, the app may read its table.
+    pub async fn probe(&self) -> Result<(), crate::app::Refused> {
+        crate::app::until_up("eventStore", || async {
+            crate::app::resolves(self.options.get_host(), self.options.get_port()).await?;
+            self.prepare().await?;
+            self.check().await
+        })
+        .await
+    }
+
+    /// Computes the chain again from its first row of version 1 on; the rows of older releases before it are counted.
+    /// It reads in pages up to the head at its start: one long read would hold up a schema change, and that all appends.
+    pub async fn verify(&self) -> Result<Chain, Failure> {
+        let head = self.head().await?.unwrap_or_default();
+        let mut chain = Chain::default();
+        let (mut after, mut before) = (0_i64, None::<String>);
+        loop {
+            let sealed = chain.checked > 0;
+            let read = sqlx::query_as::<_, (i64, i64, Option<String>, Option<i64>, i64)>(VERIFY).bind(after).bind(head).bind(before).bind(sealed).bind(VERIFY_PAGE);
+            let (rows, last, hash, broken, checked) = within(&self.pool, READ_DEADLINE, async |c| read.fetch_one(c).await).await.map_err(|e| classify(&e))?;
+            chain.checked += checked;
+            chain.unchecked += rows - checked;
+            chain.broken_at = chain.broken_at.or(broken.map(|id| id.to_string()));
+            if rows < VERIFY_PAGE {
+                chain.intact = chain.broken_at.is_none();
+                return Ok(chain);
+            }
+            (after, before) = (last, hash);
+        }
     }
 
     /// Every event after `after` (all of them for `None`), then each new one as it is committed.
-    pub async fn observe(&self, after: Option<String>) -> Result<Feed, Failure> {
-        let cursor: i64 = match after {
-            // No later try reads this cursor, so it counts towards the halt.
-            Some(id) => id.parse().map_err(|_| Failure::fatal(format!("the cursor {id} is no event id of this store")))?,
-            None => 0,
-        };
+    pub async fn observe(&self, after: Option<i64>) -> Result<Feed, Failure> {
+        let cursor = after.unwrap_or_default();
+        self.listens.call_once(|| {
+            tokio::spawn(listen(self.pool.options.clone(), self.pool.age.clone(), self.origin.clone(), Arc::downgrade(&self.wake)));
+        });
         // The first page is read here, so an open feed means the store answered at the cursor.
         let first = page(&self.feeds, cursor).await?;
         let state = (self.feeds.clone(), cursor, VecDeque::<Event>::from(first), self.wake.subscribe());
@@ -566,22 +940,28 @@ impl Store {
         })))
     }
 
-    /// M1 `head`: the id of the newest event in the store, where a subscription that starts at the end begins.
-    pub async fn head(&self) -> Result<Option<String>, String> {
-        let id: Option<i64> =
-            within(READ_DEADLINE, sqlx::query_scalar("SELECT MAX(id) FROM eventstore").fetch_one(&self.pool)).await.map_err(|e| e.to_string())?;
-        Ok(id.map(|id| id.to_string()))
+    /// M1 `head`: the position of the newest event in the store.
+    pub async fn head(&self) -> Result<Option<i64>, Failure> {
+        within(&self.pool, READ_DEADLINE, async |c| sqlx::query_scalar("SELECT MAX(id) FROM eventstore").fetch_one(c).await).await.map_err(|e| classify(&e))
+    }
+
+    /// M1 `hash_at`: the hash of the event at a position, when there is one.
+    pub async fn hash_at(&self, id: &str) -> Result<Option<String>, Failure> {
+        let Ok(position) = id.parse::<i64>() else { return Ok(None) };
+        let read = sqlx::query_scalar::<_, Option<String>>("SELECT hash FROM eventstore WHERE id = $1").bind(position);
+        within(&self.pool, READ_DEADLINE, async |c| read.fetch_optional(c).await).await.map(Option::flatten).map_err(|e| classify(&e))
     }
 
     /// The newest `count` events, newest first, each with its stored per-subject playhead.
-    pub async fn recent(&self, count: usize) -> Result<Vec<(Event, u64)>, sqlx::Error> {
+    pub async fn recent(&self, count: usize) -> Result<Vec<(Event, Option<u64>)>, sqlx::Error> {
         let sql = format!("SELECT {COLUMNS} FROM eventstore ORDER BY id DESC LIMIT $1");
-        let rows = within(READ_DEADLINE, sqlx::query(&sql).bind(i64::try_from(count).unwrap_or(i64::MAX)).fetch_all(&self.pool)).await?;
+        let count = i64::try_from(count).unwrap_or(i64::MAX);
+        let rows = within(&self.pool, READ_DEADLINE, async |c| sqlx::query(&sql).bind(count).fetch_all(c).await).await?;
         rows.iter()
             .map(|row| {
                 let event = Event::from_row(row)?;
                 let playhead = event.playhead.unsigned_abs();
-                Ok((event, playhead))
+                Ok((event, Some(playhead)))
             })
             .collect()
     }
@@ -589,564 +969,94 @@ impl Store {
 
 /// The precondition that guards a write after `load`: the subject must still be at its playhead.
 pub fn unchanged_since(subject: &str, token: Option<&str>) -> Precondition {
-    match token {
-        Some(playhead) => Precondition::OnPlayhead(subject.to_owned(), playhead.parse().unwrap_or(-1)),
-        None => Precondition::Pristine(subject.to_owned()),
-    }
+    Precondition::Playhead(subject.to_owned(), token.map_or(0, |playhead| playhead.parse().unwrap_or(-1)))
 }
 
 impl AppendError {
     /// A lost precondition on a create means the subject exists; on a mutate it means a race.
     pub fn into_api(self, on_precondition: impl FnOnce() -> ApiError) -> ApiError {
         match self {
-            Self::PreconditionFailed => on_precondition(),
+            Self::PreconditionFailed(_) => on_precondition(),
             Self::Refused(error) => error,
             Self::Store(error) => error.into(),
         }
     }
 }
 
-/// `250.0` as `250`: jsonb keeps a number's scale, where EventSourcingDB hands back the plain integer.
-fn whole_numbers(value: Value) -> Value {
-    match value {
-        Value::Number(n) => match n.as_f64() {
-            Some(f) if n.is_f64() && f.fract() == 0.0 && f.abs() < 9.0e15 => Value::from(f as i64),
-            _ => Value::Number(n),
-        },
-        Value::Array(items) => Value::Array(items.into_iter().map(whole_numbers).collect()),
-        Value::Object(fields) => Value::Object(fields.into_iter().map(|(k, v)| (k, whole_numbers(v))).collect()),
-        other => other,
+/// The next events of a feed, up to `FEED_PAGE` of them or `FEED_PAGE_BYTES` of payload, and the newest of the log. Only the
+/// payloads of the page are read for their size.
+const PAGE: &str = "
+WITH RECURSIVE ids AS (SELECT id, row_number() OVER (ORDER BY id) AS n FROM (SELECT id FROM eventstore WHERE id > $1 ORDER BY id LIMIT $2) next),
+page AS (
+    SELECT $1 AS id, 0::bigint AS n, 0::bigint AS bytes
+    UNION ALL
+    SELECT ids.id, ids.n, page.bytes + (SELECT octet_length(payload::text) FROM eventstore WHERE eventstore.id = ids.id)
+    FROM page JOIN ids ON ids.n = page.n + 1 WHERE page.bytes < $3
+)
+SELECT (SELECT COALESCE(MAX(id), 0) FROM eventstore) AS head, page.n, page.bytes,
+    e.id, e.subject, e.playhead, e.type, e.correlation_id, e.payload, e.recorded_on, e.causation_id, e.hash
+FROM page LEFT JOIN eventstore e ON e.id = page.id AND page.n > 0 ORDER BY page.n";
+
+async fn page(lines: &Lines, after: i64) -> Result<Vec<Event>, Failure> {
+    let read = sqlx::query(PAGE).bind(after).bind(FEED_PAGE).bind(FEED_PAGE_BYTES);
+    let rows = within(lines, READ_DEADLINE, async |c| read.fetch_all(c).await).await.map_err(|e| classify(&e))?;
+    let head: i64 = rows.first().ok_or_else(|| Failure::fatal("a page of the feed has no head"))?.try_get("head").map_err(|e| classify(&e))?;
+    // A restore may be over between two pages, without a call that failed.
+    if head < after {
+        return Err(crate::cursor::other_store(&format!("the feed is at {after}, and the newest event is {head}")));
     }
-}
-
-/// The playhead each precondition expects of its subject: 0 for a pristine one.
-fn expected_heads(preconditions: &[Precondition]) -> (Vec<String>, Vec<i64>) {
-    preconditions
-        .iter()
-        .filter_map(|p| match p {
-            Precondition::Pristine(on) => Some((on.clone(), 0)),
-            Precondition::OnPlayhead(on, expected) => Some((on.clone(), *expected)),
-            Precondition::Guarded(_) => None,
-        })
-        .unzip()
-}
-
-async fn playhead(tx: &mut PgConnection, subject: &str) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar("SELECT COALESCE(MAX(playhead), 0)::BIGINT FROM eventstore WHERE subject = $1").bind(subject).fetch_one(tx).await
-}
-
-/// One feed page under the deadline: a wait for a pooled connection or a silent server ends as an outage.
-async fn page(pool: &PgPool, after: i64) -> Result<Vec<Event>, Failure> {
-    within(READ_DEADLINE, batch(pool, after)).await.map_err(|e| classify(&e))
-}
-
-async fn batch(pool: &PgPool, after: i64) -> Result<Vec<Event>, sqlx::Error> {
-    let rows = sqlx::query(&format!("SELECT {COLUMNS} FROM eventstore WHERE id > $1 ORDER BY id LIMIT $2"))
-        .bind(after)
-        .bind(BATCH)
-        .fetch_all(pool)
-        .await?;
-    rows.iter().map(Event::from_row).collect()
+    let mut before = 0;
+    let event = |row: &PgRow| {
+        let sum: i64 = row.try_get("bytes")?;
+        let bytes = usize::try_from(sum - before).unwrap_or_default();
+        before = sum;
+        Ok(Event { hash: row.try_get::<Option<String>, _>("hash")?.unwrap_or_default(), bytes, ..Event::from_row(row)? })
+    };
+    // The first row only opens the page, and the size in each row holds those before it.
+    rows.iter().skip(1).map(event).collect::<Result<_, sqlx::Error>>().map_err(|e| classify(&e))
 }
 
 /// Wakes the feeds when another process appends; this process's own appends wake them directly.
-/// The listener has its own connection, outside the pool the requests share.
-async fn listen(url: String, origin: Arc<str>, wake: Arc<watch::Sender<u64>>) {
-    loop {
-        match PgListener::connect(&url).await {
-            Ok(mut listener) => match listener.listen("eventstore").await {
-                Ok(()) => {
-                    while let Ok(notification) = listener.recv().await {
-                        if notification.payload() != &*origin {
-                            wake.send_modify(|n| *n = n.wrapping_add(1));
-                        }
-                    }
+/// The listener has its own connection, is replaced with the others, and ends with the store.
+async fn listen(options: PgConnectOptions, age: Arc<AtomicU64>, origin: Arc<str>, wake: std::sync::Weak<watch::Sender<u64>>) {
+    while wake.strong_count() > 0 {
+        let opened = age.load(Ordering::SeqCst);
+        let listening = async {
+            // A pool of its own each time: the connection of the one before may never answer again.
+            let pool = PgPoolOptions::new().max_connections(1).acquire_timeout(PG_CONNECT_TIMEOUT).connect_lazy_with(options.clone());
+            let mut listener = PgListener::connect_with(&pool).await?;
+            tokio::time::timeout(PG_CONNECT_TIMEOUT, listener.listen("eventstore")).await.unwrap_or_else(|_| Err(no_answer(PG_CONNECT_TIMEOUT)))?;
+            while let Some(wake) = wake.upgrade().filter(|_| age.load(Ordering::SeqCst) == opened) {
+                if let Ok(told) = tokio::time::timeout(POLL, listener.recv()).await
+                    && told?.payload() != &*origin
+                {
+                    wake.send_modify(|n| *n = n.wrapping_add(1));
                 }
-                Err(error) => tracing::warn!(%error, "cannot listen for appends, polling"),
-            },
-            Err(error) => tracing::warn!(%error, "cannot listen for appends, polling"),
+            }
+            Ok::<_, sqlx::Error>(())
+        };
+        if let Err(error) = listening.await {
+            tracing::warn!(%error, "cannot listen for appends, polling");
         }
         tokio::time::sleep(POLL).await;
     }
 }
 
-/// The store the live tests run against, when `STORE_TEST_DATABASE_URL` names one.
 #[cfg(test)]
-pub async fn test_store() -> Option<Store> {
-    let url = std::env::var("STORE_TEST_DATABASE_URL").ok()?;
-    Some(Store::connect(&url, "https://esdm.io/test").await.expect("the test database is reachable"))
-}
-
-/// An event as the feed hands it out, built without a server.
-#[cfg(test)]
-#[allow(dead_code, reason = "only an app with policies tests its lanes")]
-pub fn test_event(position: i64, subject: &str, ty: &str, payload: Value) -> Event {
-    test_event_from(position, subject, ty, payload, "")
-}
-
-/// A test event that carries the correlation id of the request it came from.
-#[cfg(test)]
-#[allow(dead_code, reason = "only an app with policies replays an event")]
-pub fn test_event_from(position: i64, subject: &str, ty: &str, payload: Value, correlation_id: &str) -> Event {
-    Event {
-        position,
-        id: position.to_string(),
-        subject: subject.to_owned(),
-        ty: ty.to_owned(),
-        data: json!({ "payload": payload, "nimbusMeta": { "correlationid": correlation_id } }),
-        time: DateTime::<Utc>::UNIX_EPOCH,
-        playhead: 1,
+#[allow(dead_code, reason = "only the tests of the store stand still with the lock")]
+impl Store {
+    /// An open transaction of the app that has the append lock and does nothing more.
+    pub async fn hold_append_lock(&self) -> sqlx::Transaction<'static, sqlx::Postgres> {
+        let pool = PgPoolOptions::new().connect_lazy_with(self.options.clone());
+        let mut still = pool.begin().await.expect("a transaction");
+        sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(APPEND_LOCK).execute(&mut *still).await.expect("the lock");
+        still
     }
 }
 
-/// Against a real server, only when `STORE_TEST_DATABASE_URL` names one; otherwise each test passes empty.
+/// An error with this SQLSTATE as the server sends it.
 #[cfg(test)]
-mod tests {
-    use super::{misconfigured, misconfigured_state, transient, transient_state};
-
-    #[test]
-    fn sqlstates_are_classified_like_the_family() {
-        for code in ["08000", "08003", "08006", "57P01", "57P02", "57P03", "53300", "40001", "40P01"] {
-            assert!(transient_state(code), "{code} is transient");
-        }
-        // A protocol violation is no outage: a retry sends the same bytes again.
-        assert!(!transient_state("08P01"));
-        for code in ["28000", "28P01", "3D000", "42P01", "42P07", "42710"] {
-            assert!(misconfigured_state(code) && !transient_state(code), "{code} is a configuration error");
-        }
-        assert!(!misconfigured_state("23505") && !transient_state("23505"), "a unique violation counts");
-    }
-
-    #[tokio::test]
-    async fn a_server_that_is_not_there_counts_as_unreachable() {
-        // Treating every store error as final would halt a subscription on a database restart.
-        let error = sqlx::postgres::PgPoolOptions::new()
-            .acquire_timeout(std::time::Duration::from_secs(2))
-            .connect("postgres://app:app@127.0.0.1:9/app")
-            .await
-            .unwrap_err();
-        assert!(transient(&error), "{error:?}");
-        assert!(crate::error::ApiError::from(error).is_transient());
-        // A query the server refuses for good must not be retried without limit.
-        assert!(!transient(&sqlx::Error::RowNotFound));
-        assert!(!transient(&sqlx::Error::ColumnNotFound("x".into())));
-        assert!(!misconfigured(&sqlx::Error::RowNotFound));
-    }
-
-    // R6-7: a broken connection is an outage; a protocol violation or a TLS failure counts.
-    #[test]
-    fn a_transport_failure_is_an_outage_but_a_protocol_violation_or_a_tls_failure_counts() {
-        use std::io::{Error, ErrorKind};
-        for kind in [ErrorKind::ConnectionRefused, ErrorKind::ConnectionReset, ErrorKind::ConnectionAborted, ErrorKind::BrokenPipe, ErrorKind::UnexpectedEof] {
-            assert!(transient(&sqlx::Error::Io(Error::from(kind))), "{kind:?}");
-        }
-        assert!(!transient(&sqlx::Error::Protocol("unexpected message".into())));
-        assert!(!transient(&sqlx::Error::Tls("certificate not trusted".into())));
-    }
-
-    #[tokio::test]
-    async fn a_feed_read_against_a_silent_server_ends_as_an_outage_within_the_deadline() {
-        // A server that takes the connection and never answers held the feed for the pool's 30 s wait and more.
-        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("postgres://app:app@{}/app", silent.local_addr().unwrap());
-        tokio::spawn(async move {
-            let mut held = Vec::new();
-            while let Ok((socket, _)) = silent.accept().await {
-                held.push(socket);
-            }
-        });
-        let pool = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect_lazy(&url).unwrap();
-        let started = std::time::Instant::now();
-        let failure = super::page(&pool, 0).await.unwrap_err();
-        assert!(failure.transient, "{}", failure.message);
-        assert!(started.elapsed() < super::READ_DEADLINE + std::time::Duration::from_secs(2), "the read waited {:?}", started.elapsed());
-    }
-}
-
-#[cfg(test)]
-mod live {
-    use std::time::Duration;
-
-    use serde::{Deserialize, Serialize};
-    use serde_json::Value;
-
-    use super::{APPEND_LOCK, AppendError, DomainEvent, Guard, Precondition, Store, classify, misconfigured, misplaced_indexes, transient, unchanged_since};
-    use crate::error::ApiError;
-
-    #[derive(Serialize, Deserialize)]
-    #[serde(tag = "type", content = "payload")]
-    enum Probe {
-        #[serde(rename = "test.probe.hit")]
-        Hit { key: String },
-    }
-
-    impl DomainEvent for Probe {}
-
-    async fn store() -> Option<Store> {
-        let url = std::env::var("STORE_TEST_DATABASE_URL").ok()?;
-        Some(Store::connect(&url, "test").await.expect("the test database is reachable"))
-    }
-
-    #[test]
-    fn a_log_index_over_other_columns_or_without_its_uniqueness_is_not_in_place() {
-        let row = |name: &str, unique: bool, using: &str| (name.to_owned(), format!("CREATE {}INDEX {name} ON public.eventstore {using}", if unique { "UNIQUE " } else { "" }));
-        let good = vec![row("eventstore_pkey", true, "USING btree (id)"), row("eventstore_subject_playhead", true, "USING btree (subject, playhead)"), row("eventstore_type_idx", false, "USING btree (type, id)")];
-        assert!(misplaced_indexes(&good).is_empty());
-        let mut other_columns = good.clone();
-        other_columns[2] = row("eventstore_type_idx", false, "USING btree (type)");
-        assert_eq!(misplaced_indexes(&other_columns), ["eventstore_type_idx"]);
-        let mut not_unique = good.clone();
-        not_unique[1] = row("eventstore_subject_playhead", false, "USING btree (subject, playhead)");
-        assert_eq!(misplaced_indexes(&not_unique), ["eventstore_subject_playhead"]);
-    }
-
-    #[tokio::test]
-    async fn a_leftover_index_of_the_logs_name_on_another_table_ends_the_boot() {
-        let Ok(url) = std::env::var("STORE_TEST_DATABASE_URL") else { return };
-        let schema = format!("stale_{}", uuid::Uuid::new_v4().simple());
-        let admin = sqlx::PgPool::connect(&url).await.unwrap();
-        sqlx::raw_sql(&format!("CREATE SCHEMA {schema}; CREATE TABLE {schema}.other (x INT); CREATE INDEX eventstore_type_idx ON {schema}.other (x);")).execute(&admin).await.unwrap();
-        let scoped = format!("{url}{}options=-c%20search_path%3D{schema}", if url.contains('?') { '&' } else { '?' });
-        let refused = tokio::time::timeout(Duration::from_secs(10), Store::connect(&scoped, "test")).await.expect("the boot ends, it does not wait");
-        sqlx::raw_sql(&format!("DROP SCHEMA {schema} CASCADE")).execute(&admin).await.unwrap();
-        assert!(refused.err().is_some_and(|e| e.contains("eventstore_type_idx")));
-    }
-
-    #[tokio::test]
-    async fn a_leftover_index_of_the_logs_name_over_other_columns_ends_the_boot() {
-        let Ok(url) = std::env::var("STORE_TEST_DATABASE_URL") else { return };
-        let schema = format!("stale_{}", uuid::Uuid::new_v4().simple());
-        let admin = sqlx::PgPool::connect(&url).await.unwrap();
-        let leftover = format!("CREATE SCHEMA {schema}; CREATE TABLE {schema}.eventstore (id BIGINT PRIMARY KEY, type TEXT); CREATE INDEX eventstore_type_idx ON {schema}.eventstore (type);");
-        sqlx::raw_sql(&leftover).execute(&admin).await.unwrap();
-        let scoped = format!("{url}{}options=-c%20search_path%3D{schema}", if url.contains('?') { '&' } else { '?' });
-        let refused = tokio::time::timeout(Duration::from_secs(10), Store::connect(&scoped, "test")).await.expect("the boot ends, it does not wait");
-        sqlx::raw_sql(&format!("DROP SCHEMA {schema} CASCADE")).execute(&admin).await.unwrap();
-        assert!(refused.err().is_some_and(|e| e.contains("eventstore_type_idx")));
-    }
-
-    #[tokio::test]
-    async fn a_server_that_goes_down_or_asks_for_a_retry_is_an_outage_and_a_refusal_is_not() {
-        let Some(store) = store().await else { return };
-        // The server raises each state itself, so the driver hands it over as it does in the field.
-        let raised = async |state: &str| {
-            let raise = format!("DO $$ BEGIN RAISE EXCEPTION 'raised by the test' USING ERRCODE = '{state}'; END $$");
-            sqlx::raw_sql(&raise).execute(&store.pool).await.expect_err("the statement raises")
-        };
-        // Counting one of these as a real failure would halt every subscription on a database restart or a lost race.
-        for state in ["08000", "08003", "08006", "40001", "40P01", "57P01", "57P02", "57P03"] {
-            let error = raised(state).await;
-            assert!(transient(&error) && classify(&error).transient && !misconfigured(&error), "{state}: {error:?}");
-        }
-        for state in ["23505", "22P02", "42P01", "57014", "28P01", "28000", "3D000"] {
-            let error = raised(state).await;
-            assert!(!transient(&error) && !classify(&error).transient, "{state}: {error:?}");
-        }
-        // A configuration error is never transient (D4): the role exits at boot instead of waiting.
-        for state in ["28P01", "28000", "3D000", "42P01"] {
-            assert!(misconfigured(&raised(state).await), "{state}");
-        }
-        // A connection the server closed fails in the driver, with no state at all.
-        let mut gone = store.pool.acquire().await.unwrap().detach();
-        let _ = sqlx::query("SELECT pg_terminate_backend(pg_backend_pid())").execute(&mut gone).await;
-        let error = sqlx::query("SELECT 1").execute(&mut gone).await.expect_err("the connection is closed");
-        assert!(error.as_database_error().is_none() && transient(&error), "{error:?}");
-    }
-
-    /// A TCP hop that holds every forwarded chunk for `delay`, like a database across a network.
-    async fn slow_proxy(url: &str, delay: Duration) -> String {
-        let rest = &url[url.rfind('@').map_or(url.find("://").unwrap() + 3, |at| at + 1)..];
-        let upstream = rest[..rest.find('/').unwrap_or(rest.len())].to_owned();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            while let Ok((client, _)) = listener.accept().await {
-                let Ok(server) = tokio::net::TcpStream::connect(&upstream).await else { continue };
-                let (client_read, client_write) = client.into_split();
-                let (server_read, server_write) = server.into_split();
-                tokio::spawn(pump(client_read, server_write, delay));
-                tokio::spawn(pump(server_read, client_write, delay));
-            }
-        });
-        url.replacen(&rest[..rest.find('/').unwrap_or(rest.len())], &format!("127.0.0.1:{port}"), 1)
-    }
-
-    async fn pump(mut from: tokio::net::tcp::OwnedReadHalf, mut to: tokio::net::tcp::OwnedWriteHalf, delay: Duration) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let mut buffer = vec![0u8; 64 * 1024];
-        while let Ok(read) = from.read(&mut buffer).await {
-            if read == 0 {
-                break;
-            }
-            tokio::time::sleep(delay).await;
-            if to.write_all(&buffer[..read]).await.is_err() {
-                break;
-            }
-        }
-        let _ = to.shutdown().await;
-    }
-
-    fn hit(key: &str) -> Vec<Probe> {
-        vec![Probe::Hit { key: key.to_owned() }]
-    }
-
-    /// At most one hit per key; the read is slow, so an unlocked check would let both writers in.
-    struct OneHit(String);
-
-    impl Guard for OneHit {
-        fn select(&self, query: &mut sqlx::QueryBuilder<'static, sqlx::Postgres>) {
-            query.push("type = 'test.probe.hit' AND payload ->> 'key' = ").push_bind(self.0.clone());
-        }
-
-        fn judge(&self, stored: &[(String, Value)]) -> Result<(), ApiError> {
-            std::thread::sleep(Duration::from_millis(200));
-            if stored.is_empty() { Ok(()) } else { Err(ApiError::conflict("taken", &[])) }
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn two_writers_at_one_playhead_cannot_both_append() {
-        let Some(store) = store().await else { return };
-        let subject = format!("/test/{}", uuid::Uuid::new_v4());
-        store.append(&subject, &hit("a"), vec![unchanged_since(&subject, None)], "c", None).await.unwrap();
-        let token = store.load::<Probe>(&subject).await.unwrap().token;
-        // A store that numbered rows without checking the read playhead would accept both.
-        let (b, c) = (hit("b"), hit("c"));
-        let (a, b) = tokio::join!(
-            store.append(&subject, &b, vec![unchanged_since(&subject, token.as_deref())], "c", None),
-            store.append(&subject, &c, vec![unchanged_since(&subject, token.as_deref())], "c", None),
-        );
-        assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
-        assert!(matches!(a.err().or(b.err()), Some(AppendError::PreconditionFailed)));
-        assert_eq!(store.load::<Probe>(&subject).await.unwrap().token.as_deref(), Some("2"));
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_boundary_check_and_its_append_share_one_locked_transaction() {
-        let Some(store) = store().await else { return };
-        let key = uuid::Uuid::new_v4().to_string();
-        let (one, two) = (format!("/test/{}", uuid::Uuid::new_v4()), format!("/test/{}", uuid::Uuid::new_v4()));
-        let guarded = |subject: &str| vec![unchanged_since(subject, None), Precondition::Guarded(Box::new(OneHit(key.clone())))];
-        // A check that ran before the transaction, or without the lock, would see no hit in either writer.
-        let events = hit(&key);
-        let (a, b) = tokio::join!(store.append(&one, &events, guarded(&one), "c", None), store.append(&two, &events, guarded(&two), "c", None));
-        assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
-        assert!(matches!(a.err().or(b.err()), Some(AppendError::Refused(_))));
-    }
-
-    #[tokio::test]
-    async fn a_whole_number_comes_back_without_a_fraction() {
-        let Some(store) = store().await else { return };
-        let subject = format!("/test/{}", uuid::Uuid::new_v4());
-        let before = store.head().await.unwrap();
-        #[derive(Serialize, Deserialize)]
-        #[serde(tag = "type", content = "payload")]
-        enum Paid {
-            #[serde(rename = "test.probe.paid")]
-            Paid { amount: f64, rate: f64 },
-        }
-        impl DomainEvent for Paid {}
-        store.append(&subject, &[Paid::Paid { amount: 250.0, rate: 0.5 }], vec![unchanged_since(&subject, None)], "c", None).await.unwrap();
-        let mut feed = store.observe(before).await.unwrap();
-        loop {
-            let event = futures::StreamExt::next(&mut feed).await.unwrap().unwrap();
-            if event.subject() == subject {
-                // jsonb keeps the scale, so an unnormalized 250.0 reads back as 250.0, not ESDB's 250.
-                let payload = &event.data()["payload"];
-                assert_eq!((payload["amount"].to_string().as_str(), payload["rate"].to_string().as_str()), ("250", "0.5"));
-                break;
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn more_live_feeds_than_pooled_connections_all_see_a_new_event() {
-        let Some(store) = store().await else { return };
-        let subject = format!("/test/{}", uuid::Uuid::new_v4());
-        let head = store.head().await.unwrap();
-        // A feed holds no connection between reads, so three times the feed pool still moves.
-        let mut feeds = Vec::new();
-        for _ in 0..3 * super::FEED_CONNECTIONS {
-            feeds.push(store.observe(head.clone()).await.unwrap());
-        }
-        store.append(&subject, &[Probe::Hit { key: "k".into() }], Vec::new(), "c", None).await.unwrap();
-        for mut feed in feeds {
-            let seen = tokio::time::timeout(Duration::from_secs(10), async {
-                loop {
-                    if futures::StreamExt::next(&mut feed).await.unwrap().unwrap().subject() == subject {
-                        break;
-                    }
-                }
-            });
-            seen.await.expect("a feed waited for a connection another feed held");
-        }
-    }
-
-    #[tokio::test]
-    async fn a_feed_resumes_after_its_cursor_in_global_order() {
-        let Some(store) = store().await else { return };
-        let subject = format!("/test/{}", uuid::Uuid::new_v4());
-        let before = store.head().await.unwrap();
-        store.append(&subject, &hit("x"), vec![unchanged_since(&subject, None)], "c", None).await.unwrap();
-        store.append(&subject, &hit("y"), vec![unchanged_since(&subject, Some("1"))], "c", None).await.unwrap();
-        let mut feed = store.observe(before).await.unwrap();
-        let mut seen = Vec::new();
-        while seen.len() < 2 {
-            let event = futures::StreamExt::next(&mut feed).await.unwrap().unwrap();
-            if event.subject() == subject {
-                seen.push(event.data()["payload"]["key"].as_str().unwrap_or_default().to_owned());
-            }
-        }
-        assert_eq!(seen, ["x", "y"]);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn sixteen_writers_append_at_least_100_times_a_second_over_a_slow_network() {
-        let Ok(url) = std::env::var("STORE_TEST_DATABASE_URL") else { return };
-        let proxied = slow_proxy(&url, Duration::from_millis(5)).await;
-        // Measure the round trips, not the disk: a busy host's fsync would stall either design alike.
-        let separator = if proxied.contains('?') { '&' } else { '?' };
-        let store = Store::connect(&format!("{proxied}{separator}options=-c%20synchronous_commit%3Doff"), "test").await.unwrap();
-        // A client-driven transaction holds the append lock over ~5 round trips: about 20 appends/s here.
-        let started = std::time::Instant::now();
-        let writers = (0..16).map(|_| {
-            let store = store.clone();
-            tokio::spawn(async move {
-                for _ in 0..50 {
-                    let subject = format!("/test/{}", uuid::Uuid::new_v4());
-                    store.append(&subject, &hit("w"), vec![unchanged_since(&subject, None)], "c", None).await.unwrap();
-                }
-            })
-        });
-        for writer in writers.collect::<Vec<_>>() {
-            writer.await.unwrap();
-        }
-        let rate = 800.0 / started.elapsed().as_secs_f64();
-        assert!(rate >= 100.0, "{rate:.0} appends/s");
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_append_sees_a_commit_that_landed_while_it_waited_for_the_lock() {
-        let Some(store) = store().await else { return };
-        let (checked, target) = (format!("/test/{}", uuid::Uuid::new_v4()), format!("/test/{}", uuid::Uuid::new_v4()));
-        let mut blocker = store.pool.begin().await.unwrap();
-        sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(APPEND_LOCK).execute(&mut *blocker).await.unwrap();
-        sqlx::query("INSERT INTO eventstore (subject, playhead, type, source, correlation_id, payload) VALUES ($1, 1, 'test.probe.hit', 'test', 'c', '{}')")
-            .bind(&checked)
-            .execute(&mut *blocker)
-            .await
-            .unwrap();
-        let waiting = {
-            let (store, checked, target) = (store.clone(), checked.clone(), target.clone());
-            tokio::spawn(async move { store.append(&target, &hit("late"), vec![unchanged_since(&checked, None)], "c", None).await })
-        };
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        blocker.commit().await.unwrap();
-        // One statement whose snapshot predates the lock (a single CTE) would still see `checked` pristine.
-        assert!(matches!(waiting.await.unwrap(), Err(AppendError::PreconditionFailed)));
-        assert_eq!(store.load::<Probe>(&target).await.unwrap().token, None);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_listener_and_the_feeds_leave_the_request_pool_whole() {
-        let Some(store) = store().await else { return };
-        let _feed = store.observe(None).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        // A listener connected through the pool keeps one of its 10 connections for good.
-        let acquires = (0..super::PG_POOL).map(|_| store.pool.acquire());
-        let held = tokio::time::timeout(Duration::from_secs(5), futures::future::try_join_all(acquires)).await;
-        assert!(matches!(held, Ok(Ok(ref connections)) if connections.len() == super::PG_POOL as usize));
-    }
-
-    /// A TCP hop to the real server that stops passing bytes (both ways) once `frozen` is set.
-    async fn freezable_proxy(url: &str, frozen: std::sync::Arc<std::sync::atomic::AtomicBool>) -> String {
-        let rest = &url[url.rfind('@').map_or(url.find("://").unwrap() + 3, |at| at + 1)..];
-        let upstream = rest[..rest.find('/').unwrap_or(rest.len())].to_owned();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            while let Ok((client, _)) = listener.accept().await {
-                let Ok(server) = tokio::net::TcpStream::connect(&upstream).await else { continue };
-                let (client_read, client_write) = client.into_split();
-                let (server_read, server_write) = server.into_split();
-                tokio::spawn(freezable_pump(client_read, server_write, frozen.clone()));
-                tokio::spawn(freezable_pump(server_read, client_write, frozen.clone()));
-            }
-        });
-        url.replacen(&rest[..rest.find('/').unwrap_or(rest.len())], &format!("127.0.0.1:{port}"), 1)
-    }
-
-    async fn freezable_pump(mut from: tokio::net::tcp::OwnedReadHalf, mut to: tokio::net::tcp::OwnedWriteHalf, frozen: std::sync::Arc<std::sync::atomic::AtomicBool>) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let mut buffer = vec![0u8; 64 * 1024];
-        while let Ok(read) = from.read(&mut buffer).await {
-            if read == 0 {
-                break;
-            }
-            while frozen.load(std::sync::atomic::Ordering::SeqCst) {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            if to.write_all(&buffer[..read]).await.is_err() {
-                break;
-            }
-        }
-    }
-
-    /// Every store call against a server that stops answering mid-connection fails transient within
-    /// its deadline (reads 10 s, the append with its boundary check 20 s), never hangs.
-    #[tokio::test]
-    async fn every_call_against_a_silent_store_fails_transient_within_its_deadline() {
-        let Ok(url) = std::env::var("STORE_TEST_DATABASE_URL") else { return };
-        let frozen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let store = Store::connect(&freezable_proxy(&url, frozen.clone()).await, "test").await.unwrap();
-        frozen.store(true, std::sync::atomic::Ordering::SeqCst);
-        let bound = |deadline: Duration| deadline + Duration::from_secs(3);
-        let read = |r: Result<(), sqlx::Error>| r.map_err(|e| transient(&e));
-        let started = std::time::Instant::now();
-        let (load, exists, head, recent, plain, guarded) = tokio::join!(
-            tokio::time::timeout(bound(super::READ_DEADLINE), async { read(store.load::<Probe>("/silent/1").await.map(|_| ())) }),
-            tokio::time::timeout(bound(super::READ_DEADLINE), async { read(store.exists("/silent/1").await.map(|_| ())) }),
-            tokio::time::timeout(bound(super::READ_DEADLINE), async { store.head().await.map(|_| ()).map_err(|_| true) }),
-            tokio::time::timeout(bound(super::READ_DEADLINE), async { read(store.recent(5).await.map(|_| ())) }),
-            tokio::time::timeout(bound(super::WRITE_DEADLINE), async { store.append("/silent/2", &hit("a"), vec![], "c", None).await }),
-            tokio::time::timeout(bound(super::WRITE_DEADLINE), async { store.append("/silent/3", &hit("b"), vec![Precondition::Guarded(Box::new(OneHit("b".into())))], "c", None).await }),
-        );
-        for (name, answer) in [("load", load), ("exists", exists), ("head", head), ("recent", recent)] {
-            assert_eq!(answer.unwrap_or_else(|_| panic!("{name} hung past its deadline")), Err(true), "{name} fails transient");
-        }
-        for (name, answer) in [("append", plain), ("guarded append", guarded)] {
-            match answer.unwrap_or_else(|_| panic!("{name} hung past its deadline")) {
-                Err(AppendError::Store(error)) => assert!(transient(&error), "{name}: {error}"),
-                other => panic!("{name}: {other:?}"),
-            }
-        }
-        assert!(started.elapsed() < bound(super::WRITE_DEADLINE), "{:?}", started.elapsed());
-    }
-
-    /// 64 appends at once share group commits of at most 32 (one transaction each), and the one
-    /// whose precondition fails is refused alone: the others in its batch land.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn group_commit_batches_appends_one_transaction_at_a_time() {
-        let Some(store) = store().await else { return };
-        let run = uuid::Uuid::new_v4().simple().to_string();
-        let subject = |n: usize| format!("/gc/{run}/{n}");
-        let taken = subject(0);
-        store.append(&taken, &hit("x"), vec![], "c", None).await.unwrap();
-        let mut listener = sqlx::postgres::PgListener::connect(&std::env::var("STORE_TEST_DATABASE_URL").unwrap()).await.unwrap();
-        listener.listen("eventstore").await.unwrap();
-        let events = hit("a");
-        let appends = (1..=64).map(|n| {
-            let (store, subject, events) = (store.clone(), if n == 7 { taken.clone() } else { subject(n) }, &events);
-            async move { store.append(&subject, events, vec![unchanged_since(&subject, None)], "c", None).await }
-        });
-        let results = futures::future::join_all(appends).await;
-        assert!(matches!(results[6], Err(AppendError::PreconditionFailed)), "{:?}", results[6]);
-        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 63, "the others in its batch land");
-        // A transaction notifies once per payload, so the notifications of this store count its commits.
-        let mut commits = 0;
-        while let Ok(Ok(notification)) = tokio::time::timeout(Duration::from_millis(500), listener.recv()).await {
-            commits += usize::from(notification.payload() == &*store.origin);
-        }
-        assert!((2..63).contains(&commits), "63 appends share 2 or more group commits of at most APPEND_BATCH, saw {commits} commits");
-    }
+#[allow(dead_code, reason = "only the tests of the failure rule make one")]
+pub fn server_error(state: &str) -> sqlx::Error {
+    sqlx::Error::Database(Box::new(Refusal { state: state.to_owned(), message: "told".to_owned() }))
 }

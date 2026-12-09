@@ -8,6 +8,20 @@ use serde_json::{Map, Value};
 use crate::error::ModelError;
 use crate::js;
 
+/// What the checks of a model found: `<code>: <document>: <text>` each.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Findings {
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+impl Findings {
+    pub fn extend(&mut self, other: Findings) {
+        self.errors.extend(other.errors);
+        self.warnings.extend(other.warnings);
+    }
+}
+
 /// Aggregate-lifecycle role of a command or event, from an annotation or a verb heuristic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Lifecycle {
@@ -52,7 +66,7 @@ pub fn lifecycle_from_name(name: &str, annotation: Option<&str>) -> Result<Lifec
             "create" => Ok(Lifecycle::Create),
             "mutate" => Ok(Lifecycle::Mutate),
             "delete" => Ok(Lifecycle::Delete),
-            other => Err(ModelError::InvalidLifecycle(other.to_string())),
+            other => Err(ModelError::InvalidLifecycle { name: name.to_owned(), lifecycle: other.to_owned() }),
         };
     }
 
@@ -139,6 +153,8 @@ impl Field {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Schema {
     pub fields: Vec<Field>,
+    /// The schema as the document has it.
+    pub raw: Map<String, Value>,
 }
 
 impl Schema {
@@ -154,7 +170,7 @@ impl Schema {
             })
             .collect();
 
-        Schema { fields }
+        Schema { fields, raw: raw.clone() }
     }
 
     pub fn field(&self, name: &str) -> Option<&Field> {
@@ -176,6 +192,7 @@ impl Schema {
                 .iter()
                 .map(|f| f.with_identity(f.name == identity_field))
                 .collect(),
+            raw: self.raw.clone(),
         }
     }
 }
@@ -214,6 +231,10 @@ pub struct Command {
     /// Names of the events this command publishes, in declared order.
     pub publishes: Vec<String>,
     pub lifecycle: Lifecycle,
+    /// The boundary the command is bound to (proposal 0007 section 8), `None` for one of an aggregate.
+    pub boundary: Option<String>,
+    /// The invariants that do not stop the command while they are broken already (proposal 0002).
+    pub allowed_while_broken: Vec<String>,
 }
 
 impl Command {
@@ -249,12 +270,15 @@ pub struct Admit {
 /// Aggregate lifecycle (proposal 0001): states, transitions (evolve) and admits (decide).
 #[derive(Debug, Clone, PartialEq)]
 pub struct StateMachine {
+    pub name: String,
     pub bounded_context: String,
     pub aggregate: String,
     pub initial: String,
     pub states: Vec<State>,
     pub transitions: Vec<Transition>,
     pub admits: Vec<Admit>,
+    /// Events that leave the machine where it is.
+    pub neutral: Vec<String>,
 }
 
 impl StateMachine {
@@ -268,6 +292,14 @@ impl StateMachine {
 
     pub fn admit_for(&self, command: &str) -> Option<&Admit> {
         self.admits.iter().find(|a| a.command == command)
+    }
+
+    /// The states a command is allowed in: its `from`, or every state that is not final.
+    pub fn admitted_in(&self, command: &str) -> Vec<&str> {
+        match self.admit_for(command) {
+            Some(admit) if !admit.from.is_empty() => admit.from.iter().map(String::as_str).collect(),
+            _ => self.states.iter().filter(|s| !s.r#final).map(|s| s.name.as_str()).collect(),
+        }
     }
 
     pub fn state_names(&self) -> Vec<&str> {
@@ -287,6 +319,10 @@ pub struct Aggregate {
     pub events: Vec<Event>,
     pub commands: Vec<Command>,
     pub state_machine: Option<StateMachine>,
+    pub invariants: Vec<NamedRule>,
+    /// The free-standing events of a context and the commands bound to its boundaries (proposal 0007
+    /// section 8). The unit has the name of the context, no state and no state machine.
+    pub free: bool,
 }
 
 impl Aggregate {
@@ -319,6 +355,9 @@ impl Aggregate {
 /// One entry of a read model's `projections`: which event feeds it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Projection {
+    /// The context of the event, the one of the read model when absent.
+    pub bounded_context: String,
+    /// The aggregate, or the name of the context for a free-standing event.
     pub aggregate: String,
     pub event: String,
     /// The prose rule, if any.
@@ -340,6 +379,11 @@ pub struct ReadModel {
 }
 
 impl ReadModel {
+    /// The column that addresses a row: the first one.
+    pub fn key(&self) -> &str {
+        self.columns.fields.first().map_or("id", |f| f.name.as_str())
+    }
+
     pub fn projects_event(&self, event: &str) -> bool {
         self.projections.iter().any(|p| p.event == event)
     }
@@ -359,6 +403,8 @@ impl ReadModel {
 pub struct NamedRule {
     pub name: String,
     pub rule: String,
+    /// Whether the rule is FEEL: by the config, the document or the prefix of the string. The others are prose.
+    pub feel: bool,
 }
 
 /// A query over one read model.
@@ -376,6 +422,10 @@ pub struct Query {
     pub constraints: Vec<NamedRule>,
     /// `result.type: array`: a list query (proposal 0008 section 1).
     pub is_list: bool,
+    /// The raw `result`.
+    pub result: Map<String, Value>,
+    /// The rules of the document are FEEL, by the config or the annotation.
+    pub feel: bool,
 }
 
 impl Query {
@@ -383,10 +433,9 @@ impl Query {
         self.annotations.get(key).and_then(Value::as_str)
     }
 
-    /// The constraints are FEEL (the `esdm-extensions.io/lang: feel` annotation): the query takes
-    /// parameters, pages and answers `{ items, total }` as proposal 0008 says.
+    /// The query takes parameters, pages and answers `{ items, total }` as proposal 0008 says.
     pub fn is_feel(&self) -> bool {
-        self.annotation(LANG_ANNOTATION) == Some("feel")
+        self.feel || self.constraints.iter().any(|c| c.feel)
     }
 }
 
@@ -401,12 +450,13 @@ pub struct EventRef {
     pub event: String,
 }
 
-/// One command a document points at.
+/// One command a document points at, of an aggregate or bound to a boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandRef {
     pub bounded_context: String,
     pub aggregate: String,
     pub command: String,
+    pub boundary: Option<String>,
 }
 
 /// An `identifiedBy` entry of a dynamic consistency boundary.
@@ -417,6 +467,7 @@ pub struct BoundaryKey {
     pub source: String,
     pub field: Option<String>,
     pub value: Option<Value>,
+    pub generator: Option<String>,
 }
 
 /// A `consults` entry: an event type and the FEEL selector of one instance (proposal 0007).
@@ -512,8 +563,10 @@ pub struct SideEffect {
 #[derive(Debug, Clone, PartialEq)]
 pub struct EventHandler {
     pub name: String,
+    pub delivery_guarantee: String,
     pub handles: Vec<EventRef>,
     pub side_effects: Vec<SideEffect>,
+    pub constraints: Vec<NamedRule>,
 }
 
 /// A bounded context with its aggregates, read models and queries.
@@ -546,19 +599,16 @@ impl BoundedContext {
     }
 }
 
-/// A policy: one handled event triggers one emitted command, both aggregate-bound.
+/// A policy: every event in `handles` sends every command in `emits` (proposal 0005).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Policy {
     pub name: String,
     pub domain: String,
-    pub handle_context: String,
-    pub handle_aggregate: String,
-    pub handle_event: String,
-    pub emit_context: String,
-    pub emit_aggregate: String,
-    pub emit_command: String,
-    /// Raw `esdm-extensions.io/mapping` (proposal 0005); empty means the default convention.
+    pub handles: Vec<EventRef>,
+    pub emits: Vec<CommandRef>,
+    /// The raw mapping, from the config or the annotation; empty means the default convention.
     pub mapping: String,
+    pub constraints: Vec<NamedRule>,
 }
 
 /// One event with concrete data, in a scenario's given or then.
@@ -576,7 +626,7 @@ pub struct Scenario {
     pub command_name: String,
     pub command_data: Map<String, Value>,
     pub then_events: Vec<EventExample>,
-    /// The rejection reason, `rejected` when the rejection names none.
+    /// The invariant the rejection names, or the reason of an older model, `rejected` without both.
     pub rejection_reason: Option<String>,
 }
 
@@ -607,6 +657,8 @@ pub struct Model {
     pub process_managers: Vec<ProcessManager>,
     pub external_systems: Vec<ExternalSystem>,
     pub event_handlers: Vec<EventHandler>,
+    /// What the factory found while it resolved the documents.
+    pub findings: Findings,
 }
 
 impl Model {
@@ -623,7 +675,7 @@ impl Model {
     }
 
     pub fn command(&self, r: &CommandRef) -> Option<&Command> {
-        self.aggregate(&r.bounded_context, &r.aggregate)?.command(&r.command)
+        self.aggregate(&r.bounded_context, &r.aggregate)?.commands.iter().find(|c| c.name == r.command && c.boundary == r.boundary)
     }
 
     /// Every aggregate across all contexts, in context order.

@@ -2,12 +2,111 @@
 //! and the worker's heartbeat, which `ops status --alive` reads.
 
 use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
+use axum::extract::{Request, State};
+use axum::http::Method;
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use mongodb::Database;
+use mongodb::bson::{Document, doc};
+use mongodb::options::ClientOptions;
 use tokio::task::JoinHandle;
 
-use crate::AppState;
-use crate::failure::{Failure, delay};
+use crate::error::ApiError;
+use crate::failure::{DETERMINISTIC_ATTEMPTS, Failure, delay};
+use crate::registry::Ended;
+use crate::subscription::STOP_DEADLINE;
+use crate::{AppState, Settings};
+
+pub const MONGO_POOL: u32 = 100;
+pub const MONGO_LIFE: Duration = Duration::from_secs(30);
+pub const MONGO_CONNECT: Duration = Duration::from_secs(10);
+pub const MONGO_WAIT: Duration = Duration::from_secs(5);
+pub const MONGO_READ: Duration = Duration::from_secs(10);
+
+/// The bounds of the read store's client. The driver has none for the wait on a full pool, for the life of a
+/// connection in use and for one read, so the nearest ones are set.
+pub fn bounded(mut options: ClientOptions) -> ClientOptions {
+    options.max_pool_size = Some(MONGO_POOL);
+    options.max_idle_time = Some(MONGO_LIFE);
+    options.connect_timeout = Some(MONGO_CONNECT);
+    options.server_selection_timeout = Some(MONGO_WAIT);
+    options
+}
+
+/// A call of the read store that gets no answer in time, for a connection of a full pool included, fails as an outage.
+pub trait Answered<T>: IntoFuture<Output = mongodb::error::Result<T>> + Sized {
+    fn answered(self) -> impl Future<Output = mongodb::error::Result<T>> + Send
+    where
+        Self::IntoFuture: Send,
+    {
+        let call = tokio::time::timeout(MONGO_READ, self);
+        async { call.await.unwrap_or_else(|_| Err(no_answer())) }
+    }
+}
+
+impl<T, F: IntoFuture<Output = mongodb::error::Result<T>>> Answered<T> for F {}
+
+pub fn no_answer() -> mongodb::error::Error {
+    std::io::Error::new(std::io::ErrorKind::TimedOut, format!("the read store gave no answer within {} s", MONGO_READ.as_secs())).into()
+}
+
+/// The hosts of the read store for the log: an error of the driver names one only now and then, an answer never.
+static READ_STORE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+pub fn read_store_hosts() -> &'static str {
+    READ_STORE.get().map_or("", String::as_str)
+}
+
+pub async fn read_store(settings: &Settings) -> Result<Database, String> {
+    let options = ClientOptions::parse(&settings.mongo_url).await.map_err(|e| format!("readStore: {e}"))?;
+    READ_STORE.get_or_init(|| options.hosts.iter().map(ToString::to_string).collect::<Vec<_>>().join(","));
+    let client = mongodb::Client::with_options(bounded(options)).map_err(|e| format!("readStore: {e}"))?;
+    Ok(client.database(&settings.mongo_db))
+}
+
+/// What the worker has prepared, as this process saw it last: both stay true once they are.
+#[derive(Clone, Default)]
+pub struct Gate(Arc<(AtomicBool, AtomicBool)>);
+
+impl Gate {
+    async fn rows_upgraded(&self, app: &AppState) -> Result<bool, ApiError> {
+        if !self.0.0.load(Ordering::Relaxed) && crate::rows::upgraded(&app.db, crate::READ_MODELS).await? {
+            self.0.0.store(true, Ordering::Relaxed);
+        }
+        Ok(self.0.0.load(Ordering::Relaxed))
+    }
+
+    async fn subscriptions_placed(&self, app: &AppState) -> Result<bool, ApiError> {
+        if !self.0.1.load(Ordering::Relaxed) && app.subscriptions.placed().await? {
+            self.0.1.store(true, Ordering::Relaxed);
+        }
+        Ok(self.0.1.load(Ordering::Relaxed))
+    }
+
+    /// Whether the rows are upgraded and the start positions are stored.
+    pub async fn is_open(&self, app: &AppState) -> Result<bool, ApiError> {
+        Ok(self.rows_upgraded(app).await? && self.subscriptions_placed(app).await?)
+    }
+}
+
+/// Before the rows are upgraded a query would leave some out, and a command taken before the subscriptions know where
+/// they start would be stored without its reactions.
+pub async fn started(State(app): State<AppState>, request: Request, next: Next) -> Response {
+    if matches!(request.uri().path(), "/health" | "/health/subscriptions" | "/health/ready") {
+        return next.run(request).await;
+    }
+    let command = request.method() == Method::POST;
+    let ready = async { Ok::<_, ApiError>(app.gate.rows_upgraded(&app).await? && (!command || app.gate.subscriptions_placed(&app).await?)) };
+    match ready.await {
+        Ok(true) => next.run(request).await,
+        Ok(false) => ApiError::starting().into_response(),
+        Err(error) => error.into_response(),
+    }
+}
 
 /// Exit codes of 1001 M16.
 pub const EXIT_USAGE: u8 = 64;
@@ -15,7 +114,12 @@ pub const EXIT_MISCONFIGURED: u8 = 78;
 
 /// Where the worker writes its heartbeat, as `ops status --alive` reads it.
 pub const HEARTBEAT: &str = "/tmp/esdm-worker.alive";
-const BEAT_EVERY: Duration = Duration::from_secs(5);
+pub const BEAT_EVERY: Duration = Duration::from_secs(5);
+/// The worker's beat in the read store, which `/health` of another process reads.
+pub const HEARTBEATS: &str = "heartbeats";
+pub const WORKER_BEAT_EVERY: Duration = Duration::from_secs(10);
+/// A worker whose loop makes no turn for so long ends itself.
+pub const STANDS_STILL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -49,52 +153,80 @@ impl Role {
     }
 }
 
-/// A store host must resolve at boot; one that does not is a setting to fix, not an outage.
-pub async fn resolves(host: &str, port: u16) -> Result<(), String> {
+/// A store host must resolve at boot; one that does not is a setting to fix, whatever the name server says of it.
+pub async fn resolves(host: &str, port: u16) -> Result<(), Failure> {
+    let unknown = |why: String| Failure { misconfigured: true, ..Failure::fatal(format!("{host} does not resolve: {why}")) };
     match tokio::net::lookup_host((host, port)).await {
-        Ok(mut found) => found.next().map(|_| ()).ok_or_else(|| format!("{host} resolves to no address")),
-        Err(error) => Err(format!("{host} does not resolve: {error}")),
+        Ok(mut found) => found.next().map(|_| ()).ok_or_else(|| unknown("no address".to_owned())),
+        Err(error) => Err(unknown(error.to_string())),
     }
 }
 
-/// Runs a boot step until it passes (nimbus `atBoot`): a configuration error ends the boot, any other
-/// failure is waited out with the M5 pace.
-pub async fn until_up<T, F, Fut>(store: &str, mut probe: F) -> Result<T, String>
+/// Why a process ends before it does its work, and the exit code that says so.
+#[derive(Debug)]
+pub struct Refused {
+    pub exit: u8,
+    pub message: String,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// A text alone names a setting no later try gets past.
+impl From<String> for Refused {
+    fn from(message: String) -> Self {
+        Self { exit: EXIT_MISCONFIGURED, message }
+    }
+}
+
+/// Runs a boot step until it passes: a configuration error ends the boot, and so does the third failure that is no
+/// outage; an outage is waited out with the M5 pace.
+pub async fn until_up<T, F, Fut>(step: &str, mut probe: F) -> Result<T, Refused>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, Failure>>,
 {
+    let mut failures = 0;
     for attempt in 1.. {
-        match probe().await {
+        let failure = match probe().await {
             Ok(value) => return Ok(value),
-            Err(failure) if failure.misconfigured => return Err(failure.message),
-            Err(failure) => {
-                let wait = delay(attempt);
-                tracing::warn!(store, error = %failure.message, ?wait, "store not up yet, probing again");
-                tokio::time::sleep(wait).await;
-            }
+            Err(failure) => failure,
+        };
+        let message = format!("{step}: {}", failure.message);
+        if failure.misconfigured {
+            return Err(message.into());
         }
+        failures += usize::from(!failure.is_transient());
+        if failures >= DETERMINISTIC_ATTEMPTS {
+            return Err(Refused { exit: 1, message });
+        }
+        let wait = delay(attempt);
+        tracing::warn!(step, error = %failure.message, failures, ?wait, "store not up yet, probing again");
+        tokio::time::sleep(wait).await;
     }
     unreachable!("the probes never run out")
 }
 
 /// M16 `probe_stores` (D4): an authenticated call to every store, so a wrong token, password or
 /// database name ends the boot with exit 78 instead of an app that answers and does nothing.
-pub async fn probe_stores(app: &AppState, read_store_url: &str) -> Result<(), String> {
-    app.store.probe().await.map_err(|e| format!("event store: {e}"))?;
-    let options = mongodb::options::ClientOptions::parse(read_store_url).await.map_err(|e| format!("read store: {e}"))?;
-    for host in &options.hosts {
-        if let mongodb::options::ServerAddress::Tcp { host, port } = host {
-            resolves(host, port.unwrap_or(27017)).await.map_err(|e| format!("read store: {e}"))?;
+pub async fn probe_stores(app: &AppState, read_store_url: &str) -> Result<(), Refused> {
+    app.store.probe().await?;
+    let options = ClientOptions::parse(read_store_url).await.map_err(|e| format!("readStore: {e}"))?;
+    until_up("readStore", || async {
+        for host in &options.hosts {
+            if let mongodb::options::ServerAddress::Tcp { host, port } = host {
+                resolves(host, port.unwrap_or(27017)).await?;
+            }
         }
-    }
-    // Listing the app's collections needs its credentials, where a ping does not.
-    until_up("read store", || async { app.db.list_collection_names().await.map(|_| ()).map_err(Failure::from) })
-        .await
-        .map_err(|e| format!("read store: {e}"))
+        // Listing the app's collections needs its credentials, where a ping does not.
+        app.db.list_collection_names().await.map(|_| ()).map_err(Failure::from)
+    })
+    .await
 }
 
-/// The heartbeat file, `$OPS_HEARTBEAT` or the default.
 /// The api's compose healthcheck (`app health`): 0 when GET /health on `port` answers 200, else 1.
 pub fn health_probe(port: &str) -> u8 {
     use std::io::{Read, Write};
@@ -110,31 +242,138 @@ pub fn health_probe(port: &str) -> u8 {
     u8::from(!answered().unwrap_or(false))
 }
 
+/// The heartbeat file, `$OPS_HEARTBEAT` or the default.
 pub fn heartbeat_file() -> String {
     std::env::var("OPS_HEARTBEAT").unwrap_or_else(|_| HEARTBEAT.to_owned())
 }
 
-/// The worker's beat: while every feed task runs (retrying and halted ones too) it writes the time
-/// to the heartbeat file and stores any status a failed write left behind. A task that ended stops
-/// the beat and the process (exit 1), so the container is restarted.
-pub async fn supervise(app: AppState, tasks: Vec<JoinHandle<()>>) {
-    beat(&app.subscriptions, &tasks, &heartbeat_file()).await;
-    std::process::exit(1);
+/// The signs of life of a worker, from the boot probe on: the time in the heartbeat file and in the read store. Both
+/// end with this value, so `ops status --alive` fails at once when the worker does.
+pub struct Beats {
+    tasks: Vec<JoinHandle<()>>,
+    file: String,
 }
 
-/// Beats until a task ends, then removes the beat, so `ops status --alive` fails at once.
-async fn beat(registry: &crate::registry::Registry, tasks: &[JoinHandle<()>], file: &str) {
-    loop {
-        if let Some(index) = tasks.iter().position(JoinHandle::is_finished) {
-            tracing::error!(critical = true, task = index, "a feed task ended; the heartbeat stops and the worker exits");
-            clear_heartbeat(file);
-            return;
+impl Beats {
+    pub fn start(db: &Database, file: String) -> Self {
+        let turns = Arc::new(AtomicU64::new(0));
+        let seen = Arc::downgrade(&turns);
+        std::thread::spawn(move || watch(|| seen.upgrade().map(|turns| turns.load(Ordering::SeqCst))));
+        let turning = async move {
+            loop {
+                turns.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        };
+        let path = file.clone();
+        let filed = async move {
+            let mut every = tokio::time::interval(BEAT_EVERY);
+            loop {
+                every.tick().await;
+                if let Err(error) = std::fs::write(&path, chrono::Utc::now().to_rfc3339()) {
+                    tracing::warn!(file = %path, %error, "heartbeat not written");
+                }
+            }
+        };
+        let beats = db.collection::<Document>(HEARTBEATS);
+        let stored = async move {
+            let mut every = tokio::time::interval(WORKER_BEAT_EVERY);
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                every.tick().await;
+                // By the clock of the read store, which all processes share.
+                if let Err(error) = beats.update_one(doc! { "_id": "worker" }, doc! { "$currentDate": { "at": true } }).upsert(true).answered().await {
+                    tracing::warn!(%error, "heartbeat not stored");
+                }
+            }
+        };
+        Self { tasks: vec![tokio::spawn(turning), tokio::spawn(filed), tokio::spawn(stored)], file }
+    }
+}
+
+impl Drop for Beats {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
         }
-        if let Err(error) = std::fs::write(file, chrono::Utc::now().to_rfc3339()) {
-            tracing::warn!(%file, %error, "heartbeat not written");
+        clear_heartbeat(&self.file);
+    }
+}
+
+/// Beside the loop, in a thread of its own. It counts its own turns, so a paused process is not ended for the pause.
+fn watch(turns: impl Fn() -> Option<u64>) {
+    let (mut last, mut still) = (None, 0);
+    while let Some(now) = turns() {
+        still = if last == Some(now) { still + 1 } else { 0 };
+        last = Some(now);
+        if still >= STANDS_STILL.as_secs() {
+            tracing::error!(critical = true, "the worker stood still for {still} s and ends");
+            std::process::exit(1);
         }
-        registry.resync().await;
-        tokio::time::sleep(BEAT_EVERY).await;
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// Waits for the worker's tasks: each runs until the worker stops, and one that ends before that ends the process.
+pub async fn work(mut tasks: Vec<JoinHandle<()>>, stopping: &Ended) -> Result<(), String> {
+    if tasks.is_empty() {
+        stopping.ended().await;
+    }
+    while !tasks.is_empty() {
+        let (ended, index, _) = futures::future::select_all(&mut tasks).await;
+        drop(tasks.swap_remove(index));
+        let cause = match ended {
+            Ok(()) if stopping.is_ended() => continue,
+            Ok(()) => "it returned".to_owned(),
+            Err(error) => Failure::from(error).message,
+        };
+        for task in tasks {
+            task.abort();
+        }
+        return Err(format!("a feed task ended: {cause}"));
+    }
+    Ok(())
+}
+
+/// Serves until the process stops: then it takes no new connection, and the requests it has may finish.
+pub async fn serve(router: axum::Router, address: &str, stopping: &Ended) -> Result<(), String> {
+    let listener = tokio::net::TcpListener::bind(address).await.map_err(|e| format!("{address}: {e}"))?;
+    tracing::info!(address, "listening");
+    let stop = stopping.clone();
+    let served = axum::serve(listener, router).with_graceful_shutdown(async move { stop.ended().await });
+    served.await.map_err(|e| e.to_string())
+}
+
+/// Runs the parts of a process until one of them ends it or it is told to stop; what runs then may finish up to the deadline.
+pub async fn run(db: &Database, stopping: &Ended, told: impl Future<Output = ()>, parts: impl Future<Output = Result<(), String>>) -> Result<(), String> {
+    let mut parts = std::pin::pin!(parts);
+    tokio::select! {
+        ended = &mut parts => return ended,
+        () = told => {}
+    }
+    tracing::info!("told to stop");
+    stopping.end();
+    // A moment more for the last save of the cursors.
+    let finished = match tokio::time::timeout(STOP_DEADLINE, &mut parts).await {
+        Ok(ended) => ended,
+        Err(_) => {
+            tracing::warn!("what still runs is given up");
+            tokio::time::timeout(Duration::from_secs(1), parts).await.unwrap_or(Ok(()))
+        }
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(1), db.client().clone().shutdown().immediate(true)).await;
+    finished
+}
+
+/// The signals that end a container or a run by hand.
+pub async fn shutdown() {
+    use tokio::signal::unix::{SignalKind, signal};
+    match signal(SignalKind::terminate()) {
+        Ok(mut terminated) => tokio::select! {
+            _ = terminated.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        },
+        Err(_) => drop(tokio::signal::ctrl_c().await),
     }
 }
 
@@ -144,80 +383,5 @@ pub fn clear_heartbeat(file: &str) {
         && error.kind() != std::io::ErrorKind::NotFound
     {
         tracing::warn!(%file, %error, "heartbeat not removed");
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_unset_or_unknown_role_is_refused_never_a_silent_all() {
-        assert_eq!(Role::parse(Some("api")), Ok(Role::Api));
-        assert!(Role::parse(None).is_err());
-        assert!(Role::parse(Some("both")).is_err());
-        assert!(Role::Api.serves_http() && !Role::Api.runs_worker());
-        assert!(!Role::Worker.serves_http() && Role::Worker.runs_worker());
-        assert!(Role::All.serves_http() && Role::All.runs_worker());
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn the_api_healthcheck_passes_only_on_a_200_from_health() {
-        use axum::http::StatusCode;
-        let serve = |status: StatusCode| async move {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let port = listener.local_addr().unwrap().port().to_string();
-            let app = axum::Router::new().route("/health", axum::routing::get(move || async move { status }));
-            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-            port
-        };
-        let (up, down) = (serve(StatusCode::OK).await, serve(StatusCode::SERVICE_UNAVAILABLE).await);
-        let probe = |port: String| tokio::task::spawn_blocking(move || health_probe(&port));
-        assert_eq!(probe(up).await.unwrap(), 0);
-        assert_eq!(probe(down).await.unwrap(), 1);
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port().to_string();
-        assert_eq!(probe(closed).await.unwrap(), 1);
-    }
-
-    #[tokio::test]
-    async fn a_feed_task_that_ends_stops_the_beat_at_once() {
-        let file = std::env::temp_dir().join(format!("esdm-beat-{}", uuid::Uuid::new_v4())).display().to_string();
-        let registry = crate::registry::Registry::memory();
-        let running = vec![tokio::spawn(std::future::pending::<()>())];
-        assert!(tokio::time::timeout(Duration::from_millis(300), beat(&registry, &running, &file)).await.is_err(), "the beat stopped while every task ran");
-        assert!(std::path::Path::new(&file).exists(), "no beat written");
-        let ended = vec![tokio::spawn(std::future::pending::<()>()), tokio::spawn(async {})];
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        tokio::time::timeout(Duration::from_secs(1), beat(&registry, &ended, &file)).await.expect("the beat went on after a task ended");
-        // A stale beat would vouch for a dead worker for another 30 s.
-        assert!(!std::path::Path::new(&file).exists(), "the beat file is still there");
-        running[0].abort();
-        ended[0].abort();
-    }
-
-    #[tokio::test]
-    async fn a_host_that_does_not_resolve_is_a_setting_not_an_outage() {
-        assert!(resolves("localhost", 80).await.is_ok());
-        assert!(resolves("no-such-host.invalid", 80).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn boot_waits_out_an_outage_but_stops_at_a_refused_setting() {
-        let tries = std::sync::atomic::AtomicUsize::new(0);
-        let up = until_up("s", || async {
-            let n = tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if n < 1 { Err(Failure::transient("connection refused")) } else { Ok(n) }
-        });
-        assert_eq!(up.await, Ok(1));
-        // A failure that is neither an outage nor a setting is waited out too (nimbus `atBoot`).
-        let tries = std::sync::atomic::AtomicUsize::new(0);
-        let up = until_up("s", || async {
-            let n = tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if n < 1 { Err(Failure::fatal("not primary")) } else { Ok(n) }
-        });
-        assert_eq!(up.await, Ok(1));
-        let setting = Failure { misconfigured: true, ..Failure::fatal("password authentication failed") };
-        let refused: Result<(), String> = until_up("s", || { let setting = setting.clone(); async move { Err(setting) } }).await;
-        assert_eq!(refused, Err("password authentication failed".to_owned()));
     }
 }

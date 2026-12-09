@@ -25,6 +25,9 @@ state:
     title: { type: string }
     completed: { type: boolean, default: false }
   required: [id, title, completed]
+invariants:
+  - name: a-deleted-task-cannot-be-renamed
+    rule: a deleted task cannot be renamed
 ---
 apiVersion: schema.esdm.io/core/v1
 kind: event

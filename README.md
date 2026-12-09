@@ -22,27 +22,37 @@ event-sourced applications. The proposals and shared contracts live in
 | [esdm-2-python](https://github.com/r-sw-eet/esdm-2-python)     | Python            | Django                                     |
 | [esdm-2-opencqrs](https://github.com/r-sw-eet/esdm-2-opencqrs) | Java              | Spring Boot + OpenCQRS                     |
 | [esdm-2-rust](https://github.com/r-sw-eet/esdm-2-rust)         | Rust              | axum                                       |
-| [esdm-extensions](https://github.com/r-sw-eet/esdm-extensions) | —                 | ESDM family proposals and shared contracts |
+| [esdm-extensions](https://github.com/r-sw-eet/esdm-extensions) | -                 | ESDM family proposals and shared contracts |
 
-Version: v0.2.0 (the wave 3 family release: merged library example, one numbers contract, all contract checks green)
+Version: v0.3.0
 
 ## Targets
 
-| Target                 | Slug (output dir)          | Event store                                                       |
-|------------------------|----------------------------|-------------------------------------------------------------------|
-| `rust-eventsourcingdb` | `generated/rust/`          | EventSourcingDB, through the official `eventsourcingdb` crate     |
-| `rust-postgres`        | `generated/rust-postgres/` | PostgreSQL 16, one `eventstore` table, through `sqlx` (no macros) |
+| Target                 | Slug (output dir)          | Event store                                                          |
+|------------------------|----------------------------|----------------------------------------------------------------------|
+| `rust-eventsourcingdb` | `generated/rust/`          | EventSourcingDB 1.3.0+, through the official `eventsourcingdb` crate |
+| `rust-postgres`        | `generated/rust-postgres/` | PostgreSQL 16, one `eventstore` table, through `sqlx` (no macros)    |
 
 Both targets share one emitter. Only the event store module, its feed and the consistency
 boundary check differ (`runtime/store*.rs`, `runtime/dcb*.rs`, the compose file and `main.rs`'s
 store setup), and an app links only its own store's crate.
 
+The app speaks only the v2 API of EventSourcingDB. A proxy in front of the store must let the HTTP method `QUERY`
+through, which reads, queries and feeds use.
+
 The Postgres store keeps `id` (bigint identity) as the global order and `playhead` as the
-per-subject version, guarded by `UNIQUE (subject, playhead)`. Every append runs in one transaction
-under one advisory lock: preconditions, then the rows, then `pg_notify`. So ids commit in order,
+per-subject version, guarded by `UNIQUE (subject, playhead)`. Appends that queue while a commit runs
+share the next transaction, under one advisory lock: preconditions, then the rows, then `pg_notify`. So ids commit in order,
 a feed that reads `id > cursor` never skips a late commit, and `/_dev/events` reports the real
 playhead. A 0007 boundary check travels with the append and is judged inside that transaction.
-Feeds wake on the notification, with a one-second poll as the fallback.
+Feeds wake on the notification, with a poll every 2 seconds as the fallback. Every event also
+carries a hash over itself and the hash before it, and `ops verify` checks that chain. It finds a changed,
+removed or swapped event in the middle. It does not find events cut off at the end, nor a chain someone wrote
+anew with every hash.
+
+The MongoDB driver (3.10) has no limit for the wait on a free connection, none for a connection's age and
+none for a silent socket. The app puts its own deadline around what it reads for a query instead, and it
+starts no more work at once than it has connections for.
 
 ## What the generated app is
 
@@ -90,7 +100,8 @@ docker compose exec worker ops status                 # JSON; exit 1 when someth
 docker compose exec worker ops retry <subscription>
 docker compose exec worker ops skip <subscription> <eventId>
 docker compose exec worker ops retry-instance <pm> <instance>
-docker compose exec worker ops skip-instance <pm> <instance> <commandId>
+docker compose exec worker ops skip-instance <pm> <instance> <id>   # of the command or the event it halted on
+docker compose exec worker ops verify                 # PostgreSQL only: the hash chain of the event log
 ```
 
 The worker picks a lifted halt up within seconds; `ops status --alive` is its healthcheck.
@@ -100,8 +111,8 @@ The worker picks a lifted halt up within seconds; `ops status --alive` is its he
 | Proposal                          | What the app does                                                                                                                           |
 |-----------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------|
 | 0001 state machine                | commands are refused outside their admitted states (409 `ILLEGAL_TRANSITION`)                                                               |
-| 0002 FEEL rules                   | guards compile to Rust (409 `GUARD_VIOLATION`); one runtime file, `feel_runtime.rs`                                                         |
-| 0004 domain console               | `/_dev/catalog`, `/_dev/bpmn`, `/_dev/events` and permissive CORS                                                                           |
+| 0002 FEEL rules                   | guards, invariants and constraints compile to Rust; one runtime file, `feel_runtime.rs`                                                     |
+| 1003 domain console               | `/_dev/catalog`, `/_dev/bpmn`, `/_dev/events` and permissive CORS, only with `DEV_CONSOLE=true`                                             |
 | 0005 reaction payloads            | a policy's FEEL mapping builds the emitted command                                                                                          |
 | 0006 process managers             | a durable feed plus timers, one Mongo document per instance (`pm_<name>`)                                                                   |
 | 0007 dynamic consistency boundary | ESDB: an EventQL precondition bounded by the read position, retried up to 3 times; Postgres: checked inside the append's locked transaction |
@@ -123,15 +134,55 @@ cargo test                                         # the model's scenarios
 docker compose up --build                          # api on :8080, worker beside it
 ```
 
-`esdmgen targets --json` lists both targets. An app's `cargo test` also runs live store tests
-(concurrent appends, boundary checks, feed order, replayed reactions) when `STORE_TEST_DATABASE_URL`
-names a PostgreSQL database or `STORE_TEST_ESDB_URL` an EventSourcingDB (its token in
-`STORE_TEST_ESDB_TOKEN`); without it they pass empty.
+`esdmgen targets --json` lists both targets.
+
+Before anything is written the generator checks the model against the rules of every proposal, with the names and types
+of each FEEL expression. Each finding is one line, `error <code>: ...` or `warning <code>: ...`, with the code of its
+proposal (`0005 E3`) or `core` for a wrong reference. All of them are printed, and one error stops the generation.
+`--skip-lint` leaves out only the external `esdm lint`. `--strict` (or `lint: { strict: true }` in `esdmgen.yaml`)
+makes the warnings of both errors.
+
+```yaml
+# esdmgen.yaml
+target: rust-eventsourcingdb
+model: model
+out: generated
+wiring: external-systems    # only when the folder of the external systems is not beside the model
+options:
+  appName: my-app
+  rules:
+    lang: feel              # every rule text of the model is FEEL (0002)
+```
+
+`options.reactions` has the mappings of policies (0005). A key that nothing reads is a warning.
+
+A generation removes the files that the last one wrote and this one does not (`.generated-files` lists them). Every
+other file in the folder stays. An app from before that list keeps its old files: generate it once into an empty folder.
 
 Every service in the generated `compose.yaml` restarts unless stopped, and every store keeps its
-data in a named volume, so `docker compose down` keeps the events and `down -v` drops them. The
-EventSourcingDB token in the file is a local development value, not a secret: set your own
-`ESDB_API_TOKEN` and `--api-token` for anything else.
+data in a named volume, so `docker compose down` keeps the events and `down -v` drops them.
+
+`docker compose up` is the local stack: `compose.override.yaml` has a known secret, opens the stores and the api on
+127.0.0.1 and switches the domain console on. To deploy, set `ESDB_API_TOKEN` (32 characters or more) or
+`POSTGRES_PASSWORD` and run `docker compose -f compose.yaml up -d --build`. Without the variable compose refuses.
+The README of each app has the rest. **New in 0.3:** whoever deployed an app with a plain `docker compose up` must name
+`-f compose.yaml` from now on, or the local secret and the console are live.
+
+## Tests
+
+```sh
+scripts/test.sh                                    # the core tier, on real stores it starts in Docker
+scripts/test.sh --full                             # both tiers
+scripts/test.sh --target rust-postgres v_hash_chain   # app tests by name, on one target
+scripts/test.sh --suite search                     # the tests of one app
+scripts/test.sh --list
+scripts/family.sh check                            # the shared vectors and models are the ones of ../esdm-extensions
+```
+
+`crates/esdm2rust/tests/apps.rs` generates one app per suite, adds the test modules of `tests/apps/` to it, builds it
+into `target/apps` and runs each test in a process of its own. The stores come from `scripts/stores.sh`, and nothing
+skips: without them the tests fail. A line `blueprint-test: <id>` above a test names the entry of the
+family's test catalog that it covers.
 
 ## Conformance
 
@@ -145,10 +196,11 @@ scripts/conformance.sh --target rust-postgres --force --app-dir examples/<app>/g
 The runner boots the app with Docker Compose, replays the scenario from
 `esdm-extensions/conformance/scenarios/` and compares the answers with the golden files. Ports are
 1815x. Passing on both `rust` and `rust-postgres`: library, todo, orders, manufacturing, directory,
-search, users, trials and external-systems, all with 0 registered divergences.
+search, users, trials and external-systems. The one registered divergence is the `playhead` of `/_dev/events`, which
+EventSourcingDB does not have.
 
-`scripts/conformance-full.sh [app ...]` (default todo, directory, search, library) is the one entry
-point for both conformance levels: C4 (`scripts/conformance.sh` on an app the bench generates from the canonical model, ports 1815x) per app, then level 2, the load
+`scripts/conformance-full.sh [app ...]` (default todo, directory, search, library, external-systems, courses) is the one entry
+point for both conformance levels: C4 (`scripts/conformance.sh` on an app generated from the model of the scenario, ports 1815x) per app, then level 2, the load
 conformance of the sibling `../esdm-bench` (`esdm-bench conform --target <t>`, ports 18170/18179) on
 both targets: concurrent writers, search narrowing, read-model indexes, odd inputs. Every target
 must pass both. Exit code 0 on a pass, 1 on a failed check. `L2_ONLY=1` skips C4.

@@ -1,0 +1,17 @@
+system: payments
+routes:
+  receive-fee-paid:
+    capability: receive-fee-paid
+    path: /hooks/payments/fee-paid
+    token:
+      kind: hmac
+      env: PAYMENTS_WEBHOOK_SECRET
+      header: X-Signature
+    payload: "{ id: reference, paidOn: paidOn }"
+    command:
+      boundedContext: fines
+      aggregate: fine
+      name: pay-fine
+    answer:
+      status: 200
+      idempotent: true

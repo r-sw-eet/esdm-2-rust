@@ -1,0 +1,17 @@
+{
+  "suite": "outbox-id",
+  "function": "process.outbox_id",
+  "description": "The id of one outbox command: <manager>:<instance>:<trigger>:<index>. The trigger is the event's position as text, or the arming id of the timer.",
+  "cases": [
+    {"id":"event","input":{"manager":"loan-watch","instance":"l1","trigger":"12","index":0},"expect":{"value":"loan-watch:l1:12:0"}},
+    {"id":"second-command","input":{"manager":"loan-watch","instance":"l1","trigger":"12","index":1},"expect":{"value":"loan-watch:l1:12:1"}},
+    {"id":"event-zero","input":{"manager":"loan-watch","instance":"l1","trigger":"0","index":0},"expect":{"value":"loan-watch:l1:0:0"}},
+    {"id":"timer","input":{"manager":"loan-watch","instance":"l1","trigger":"6f9619ff-8b86-4d01-b42d-00cf4fc964ff","index":0},"expect":{"value":"loan-watch:l1:6f9619ff-8b86-4d01-b42d-00cf4fc964ff:0"}},
+    {"id":"timer-second-command","input":{"manager":"loan-watch","instance":"l1","trigger":"a1","index":1},"expect":{"value":"loan-watch:l1:a1:1"}},
+    {"id":"upper-case-instance","input":{"manager":"loan-watch","instance":"L1","trigger":"12","index":0},"expect":{"value":"loan-watch:L1:12:0"}},
+    {"id":"hyphens-kept","input":{"manager":"trial-expiry","instance":"a-b_c","trigger":"3","index":0},"expect":{"value":"trial-expiry:a-b_c:3:0"}},
+    {"id":"two-digit-index","input":{"manager":"loan-watch","instance":"l1","trigger":"12","index":10},"expect":{"value":"loan-watch:l1:12:10"}},
+    {"id":"uuid-instance","input":{"manager":"loan-watch","instance":"0192f0c1-2b3c-7d4e-8f5a-6b7c8d9e0f1a","trigger":"7","index":0},"expect":{"value":"loan-watch:0192f0c1-2b3c-7d4e-8f5a-6b7c8d9e0f1a:7:0"}},
+    {"id":"large-position","input":{"manager":"loan-watch","instance":"l1","trigger":"9007199254740991","index":0},"expect":{"value":"loan-watch:l1:9007199254740991:0"}}
+  ]
+}

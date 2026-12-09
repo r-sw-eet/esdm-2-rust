@@ -1,0 +1,19 @@
+{
+  "suite": "minted-id-v5",
+  "function": "write.minted_id",
+  "description": "The id of a create that a reaction caused: UUIDv5 of the causation id (UTF-8) in the URL namespace 6ba7b811-9dad-11d1-80b4-00c04fd430c8.",
+  "cases": [
+    {"id":"policy","input":{"causation":"policy_stock_first_copy_1:41:0"},"expect":{"value":"99099b40-de1f-59a6-ae15-ec9d08d9bfa4"}},
+    {"id":"policy-next-index","input":{"causation":"policy_stock_first_copy_1:41:1"},"expect":{"value":"af9007f9-45f4-5cbc-af89-ce05120a8e77"}},
+    {"id":"policy-next-event","input":{"causation":"policy_stock_first_copy_1:42:0"},"expect":{"value":"4e63f1c5-7900-538f-b58a-7ce482dc9b1a"}},
+    {"id":"event-zero","input":{"causation":"policy_stock_first_copy_1:0:0"},"expect":{"value":"c56d2e93-685b-55ed-9ead-c8e8f56660d1"}},
+    {"id":"process-event","input":{"causation":"loan-watch:l1:12:0"},"expect":{"value":"fe0466ec-1b5b-5dc0-9a9a-5b5f28f4ba88"}},
+    {"id":"process-timer","input":{"causation":"loan-watch:l1:6f9619ff-8b86-4d01-b42d-00cf4fc964ff:0"},"expect":{"value":"d4b4f73a-04f1-57ad-b52a-6048fdcae78b"}},
+    {"id":"handler","input":{"causation":"handler_send_welcome_mail_1:41:0"},"expect":{"value":"d7e5ceee-15d3-5ebc-b08e-63ccf6546cc0"}},
+    {"id":"upper-case-kept","input":{"causation":"loan-watch:L1:12:0"},"expect":{"value":"039cb0a1-3c88-588d-9613-fb48043de95f"}},
+    {"id":"two-digit-index","input":{"causation":"loan-watch:l1:12:10"},"expect":{"value":"ecbbfc4f-7a1c-54a7-8af0-3f1db2f53b20"}},
+    {"id":"utf8","input":{"causation":"loan-watch:müller:12:0"},"expect":{"value":"c8c3553a-9e75-53bd-a036-4d0df541c41f"}},
+    {"id":"empty","input":{"causation":""},"expect":{"value":"1b4db7eb-4057-5ddf-91e0-36dec72071f5"}},
+    {"id":"long","input":{"causation":"loan-watch:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:12:0"},"expect":{"value":"31b04b43-d600-5ee7-aa27-f52997897adc"}}
+  ]
+}

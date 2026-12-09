@@ -1,35 +1,73 @@
 use std::fs;
 use std::path::Path;
 
+use esdm_model::{Findings, ModelOptions, parse_mappings};
 use serde_json::{Map, Value};
 
-/// An app directory's `esdmgen.yaml`; a missing or unreadable file means all defaults.
+/// An app directory's `esdmgen.yaml`; without the file everything has its default.
 #[derive(Debug, Default)]
 pub struct AppConfig {
     pub target: Option<String>,
     pub model: Option<String>,
     pub out: Option<String>,
+    pub wiring: Option<String>,
     pub strict_lint: bool,
     pub options: Map<String, Value>,
 }
 
+/// Every key the family knows, with the keys below it; an option of another generator is not unknown.
+const KNOWN: [(&str, &[&str]); 4] = [
+    ("", &["target", "model", "out", "wiring", "lint", "options"]),
+    ("/lint", &["strict"]),
+    ("/options", &["appName", "source", "namespace", "basePackage", "rules", "reactions"]),
+    ("/options/rules", &["lang"]),
+];
+
 impl AppConfig {
-    pub fn read(app_dir: &Path) -> Self {
-        let Ok(source) = fs::read_to_string(app_dir.join("esdmgen.yaml")) else {
-            return Self::default();
+    pub fn read(app_dir: &Path) -> (Self, Findings) {
+        let mut findings = Findings::default();
+        let file = app_dir.join("esdmgen.yaml");
+        if !file.exists() {
+            return (Self::default(), findings);
+        }
+        let read = fs::read_to_string(&file).map_err(|e| format!("esdmgen.yaml: {e}"));
+        let raw = match read.and_then(|source| parse_mappings(&source, "esdmgen.yaml").map_err(|e| e.to_string())) {
+            Ok(documents) => Value::Object(documents.into_iter().next().unwrap_or_default()),
+            Err(why) => {
+                findings.errors.push(format!("core: {why}"));
+                return (Self::default(), findings);
+            }
         };
-        let Some(Value::Object(raw)) = esdm_model::yaml::parse_documents(&source).ok().and_then(|d| d.into_iter().next())
-        else {
-            return Self::default();
-        };
+        for (path, known) in KNOWN {
+            let Some(value) = raw.pointer(path).filter(|v| !v.is_null()) else { continue };
+            let path = path.trim_start_matches('/').replace('/', ".");
+            let Some(value) = value.as_object() else {
+                findings.errors.push(format!("core: esdmgen.yaml: `{path}` is not a mapping"));
+                return (Self::default(), findings);
+            };
+            for key in value.keys().filter(|k| !known.contains(&k.as_str())) {
+                let key = if path.is_empty() { key.clone() } else { format!("{path}.{key}") };
+                findings.warnings.push(format!("core: esdmgen.yaml: nothing reads the key `{key}`"));
+            }
+        }
         let text = |key: &str| raw.get(key).and_then(Value::as_str).map(str::to_owned);
-        Self {
+        let config = Self {
             target: text("target"),
             model: text("model"),
             out: text("out"),
-            strict_lint: raw.get("lint").and_then(|l| l.get("strict")).and_then(Value::as_bool).unwrap_or(false),
+            wiring: text("wiring"),
+            strict_lint: raw.pointer("/lint/strict").and_then(Value::as_bool).unwrap_or(false),
             options: raw.get("options").and_then(Value::as_object).cloned().unwrap_or_default(),
-        }
+        };
+        (config, findings)
+    }
+}
+
+/// The options that change how the documents of the model are read.
+pub fn model_options(options: &Map<String, Value>) -> ModelOptions {
+    ModelOptions {
+        lang: options.get("rules").and_then(|r| r.get("lang")).cloned(),
+        reactions: options.get("reactions").and_then(Value::as_object).cloned().unwrap_or_default(),
     }
 }
 

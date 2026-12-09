@@ -1,0 +1,32 @@
+{
+  "suite": "open-value",
+  "function": "write.check_payload, on an open value of a command",
+  "description": "One value of a field that the model leaves open (type object, with or without properties, or no type). kept: the command takes it, and the read model answers the same JSON. INVALID_INPUT: the command is refused, since a store or a language of the family would change it (R9-12).",
+  "cases": [
+    {"id":"empty-object","input":{"value":{}},"expect":{"value":"kept"}},
+    {"id":"empty-list","input":{"value":[]},"expect":{"value":"kept"}},
+    {"id":"null","input":{"value":null},"expect":{"value":"kept"}},
+    {"id":"text","input":{"value":"a"},"expect":{"value":"kept"}},
+    {"id":"nested","input":{"value":{"a":{"b":[{"c":null},[1,[2]]]}}},"expect":{"value":"kept"}},
+    {"id":"empty-key","input":{"value":{"":1}},"expect":{"value":"kept"}},
+    {"id":"dotted-key","input":{"value":{"a.b":1,".":2,"a.":3}},"expect":{"value":"kept"}},
+    {"id":"dollar-inside-a-key","input":{"value":{"a$b":1,"price$":2}},"expect":{"value":"kept"}},
+    {"id":"dollar-in-a-text","input":{"value":{"a":"$title","b":"$$ROOT"}},"expect":{"value":"kept"}},
+    {"id":"underscore-keys","input":{"value":{"_id":"x","_position":"3","_":1}},"expect":{"value":"kept"}},
+    {"id":"numeric-keys","input":{"value":{"0":"a","1":"b"}},"expect":{"value":"kept"}},
+    {"id":"names-of-every-object","input":{"value":{"constructor":1,"toString":2,"prototype":3}},"expect":{"value":"kept"}},
+    {"id":"keys-keep-their-case","input":{"value":{"snake_case":1,"kebab-case":2,"camelCase":3,"ÄÖ":4}},"expect":{"value":"kept"}},
+    {"id":"largest-whole-number","input":{"value":{"n":9007199254740991}},"expect":{"value":"kept"}},
+    {"id":"smallest-whole-number","input":{"value":{"n":-9007199254740991}},"expect":{"value":"kept"}},
+    {"id":"decimals","input":{"value":[0.1,-2.5,1e-07]},"expect":{"value":"kept"}},
+    {"id":"whole-number-beyond","input":{"value":{"n":9007199254740992}},"expect":{"error":"INVALID_INPUT"}},
+    {"id":"whole-number-beyond-below-zero","input":{"value":[-9007199254740993]},"expect":{"error":"INVALID_INPUT"}},
+    {"id":"large-decimal","input":{"value":{"a":[{"n":1e+300}]}},"expect":{"error":"INVALID_INPUT"}},
+    {"id":"operator-key","input":{"value":{"$set":{"a":1}}},"expect":{"error":"INVALID_INPUT"}},
+    {"id":"dollar-alone","input":{"value":{"$":1}},"expect":{"error":"INVALID_INPUT"}},
+    {"id":"reference-key","input":{"value":{"a":{"$ref":"x","$id":"y"}}},"expect":{"error":"INVALID_INPUT"}},
+    {"id":"operator-key-in-a-list","input":{"value":[[{"$oid":"x"}]]},"expect":{"error":"INVALID_INPUT"}},
+    {"id":"proto-key","input":{"value":{"a":{"__proto__":{"b":1}}}},"expect":{"error":"INVALID_INPUT"}},
+    {"id":"bson-type-key","input":{"value":{"a":{"_bsontype":"ObjectId"}}},"expect":{"error":"INVALID_INPUT"}}
+  ]
+}

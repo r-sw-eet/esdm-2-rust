@@ -1,0 +1,25 @@
+{
+  "suite": "signature",
+  "function": "external.signature_ok",
+  "description": "The check of an inbound call: kind hmac or bearer, the secret from the environment (empty: not set), the raw body as UTF-8 text and the header value (null: no header). true lets the call in, false answers 401.",
+  "cases": [
+    {"id":"hmac-bare","input":{"kind":"hmac","secret":"c4-webhook-secret","body":"{\"paymentId\":\"p1\",\"amount\":200}","header":"9caf84d1ff5540a561ad7b58dc82744752ac1b80bda76e2b21d060aef3463570"},"expect":{"value":true}},
+    {"id":"hmac-prefix","input":{"kind":"hmac","secret":"c4-webhook-secret","body":"{\"paymentId\":\"p1\",\"amount\":200}","header":"sha256=9caf84d1ff5540a561ad7b58dc82744752ac1b80bda76e2b21d060aef3463570"},"expect":{"value":true}},
+    {"id":"hmac-upper-case-hex","input":{"kind":"hmac","secret":"c4-webhook-secret","body":"{\"paymentId\":\"p1\",\"amount\":200}","header":"9CAF84D1FF5540A561AD7B58DC82744752AC1B80BDA76E2B21D060AEF3463570"},"expect":{"value":true}},
+    {"id":"hmac-changed-body","input":{"kind":"hmac","secret":"c4-webhook-secret","body":"{\"paymentId\":\"p1\",\"amount\":200} ","header":"9caf84d1ff5540a561ad7b58dc82744752ac1b80bda76e2b21d060aef3463570"},"expect":{"value":false}},
+    {"id":"hmac-other-secret","input":{"kind":"hmac","secret":"c4-webhook-secret","body":"{\"paymentId\":\"p1\",\"amount\":200}","header":"bd980fb7da33911beda1283929b0608c966f8dfa677779e4aaac92e3b682a4f1"},"expect":{"value":false}},
+    {"id":"hmac-is-the-plain-secret","input":{"kind":"hmac","secret":"c4-webhook-secret","body":"{\"paymentId\":\"p1\",\"amount\":200}","header":"c4-webhook-secret"},"expect":{"value":false}},
+    {"id":"hmac-cut-short","input":{"kind":"hmac","secret":"c4-webhook-secret","body":"{\"paymentId\":\"p1\",\"amount\":200}","header":"9caf84d1ff5540a561ad7b58dc82744752ac1b80bda76e2b21d060aef346357"},"expect":{"value":false}},
+    {"id":"hmac-empty","input":{"kind":"hmac","secret":"c4-webhook-secret","body":"{\"paymentId\":\"p1\",\"amount\":200}","header":""},"expect":{"value":false}},
+    {"id":"hmac-missing","input":{"kind":"hmac","secret":"c4-webhook-secret","body":"{\"paymentId\":\"p1\",\"amount\":200}","header":null},"expect":{"value":false}},
+    {"id":"hmac-secret-not-set","input":{"kind":"hmac","secret":"","body":"{\"paymentId\":\"p1\",\"amount\":200}","header":"58bc3b24739ce916785cb3f65e7927624ce7f640221f4c16c0285d58282fbd89"},"expect":{"value":false}},
+    {"id":"hmac-secret-not-set-empty-key","input":{"kind":"hmac","secret":"","body":"{\"paymentId\":\"p1\",\"amount\":200}","header":"7fe2fb083db22268235c82cd3ebec771c0643a14be12fe2fc2e7ecee2ddc1d54"},"expect":{"value":false}},
+    {"id":"hmac-of-a-body-with-umlauts","input":{"kind":"hmac","secret":"c4-webhook-secret","body":"{\"name\":\"Müller\"}","header":"743b538c8236f67c3bba70323c87bf0cd395ad2b9cc711f9dfd93cdb7a0beeaf"},"expect":{"value":true}},
+    {"id":"hmac-of-an-empty-body","input":{"kind":"hmac","secret":"c4-webhook-secret","body":"","header":"69d21637653c7cecfd679df853328b73d24c9a3f06197533d949a833f5f5b511"},"expect":{"value":true}},
+    {"id":"bearer","input":{"kind":"bearer","secret":"c4-webhook-secret","body":"{\"paymentId\":\"p1\",\"amount\":200}","header":"Bearer c4-webhook-secret"},"expect":{"value":true}},
+    {"id":"bearer-without-the-scheme","input":{"kind":"bearer","secret":"c4-webhook-secret","body":"{\"paymentId\":\"p1\",\"amount\":200}","header":"c4-webhook-secret"},"expect":{"value":false}},
+    {"id":"bearer-wrong-secret","input":{"kind":"bearer","secret":"c4-webhook-secret","body":"{\"paymentId\":\"p1\",\"amount\":200}","header":"Bearer x"},"expect":{"value":false}},
+    {"id":"bearer-missing","input":{"kind":"bearer","secret":"c4-webhook-secret","body":"{\"paymentId\":\"p1\",\"amount\":200}","header":null},"expect":{"value":false}},
+    {"id":"bearer-secret-not-set","input":{"kind":"bearer","secret":"","body":"{\"paymentId\":\"p1\",\"amount\":200}","header":"Bearer "},"expect":{"value":false}}
+  ]
+}

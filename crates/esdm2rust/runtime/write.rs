@@ -2,8 +2,11 @@
 //! an empty subject, a mutate to the version it read and re-decides after a lost race; a reaction
 //! replayed after a crash finds its causation on the subject and writes nothing.
 
+use serde_json::Value;
+
 use crate::error::{ApiError, DomainError};
 use crate::store::{AppendError, DomainEvent, Store, unchanged_since};
+use crate::values::{Issue, shape, told};
 
 /// Tries of a write that loses its race, re-reading and re-deciding before each new one.
 pub const ATTEMPTS: usize = 3;
@@ -31,19 +34,22 @@ pub async fn replayed<E: DomainEvent>(store: &Store, subject: &str, causation: O
     Ok(causation.is_some() && store.load::<E>(subject).await?.caused_by(causation))
 }
 
-/// Appends a create's events to a subject without events. A reaction replayed after a crash finds
-/// its own events there: it answers like its first run and writes nothing.
+/// Decides a create and appends its events to a subject without events. A reaction replayed after a crash finds its
+/// own events there before anything is judged: it answers like its first run and writes nothing.
 #[allow(dead_code, reason = "a model without create commands creates nothing")]
 pub async fn create<E: DomainEvent>(
     store: &Store,
     subject: &str,
-    events: &[E],
     correlation_id: &str,
     causation: Option<&str>,
+    decide: impl Fn() -> Result<Vec<E>, DomainError>,
 ) -> Result<(), ApiError> {
-    match store.append(subject, events, vec![unchanged_since(subject, None)], correlation_id, causation).await {
+    if replayed::<E>(store, subject, causation).await? {
+        return Ok(());
+    }
+    match store.append(subject, &decide()?, vec![unchanged_since(subject, None)], correlation_id, causation).await {
         Ok(()) => Ok(()),
-        Err(AppendError::PreconditionFailed) => match replayed::<E>(store, subject, causation).await? {
+        Err(AppendError::PreconditionFailed(_)) => match replayed::<E>(store, subject, causation).await? {
             true => Ok(()),
             false => Err(ApiError::subject_not_pristine(subject)),
         },
@@ -77,7 +83,7 @@ pub async fn mutate<E: DomainEvent>(
         let events = decide(&loaded.events)?;
         match store.append(subject, &events, vec![unchanged_since(subject, Some(token))], correlation_id, causation).await {
             Ok(()) => return Ok(()),
-            Err(AppendError::PreconditionFailed) => {}
+            Err(AppendError::PreconditionFailed(_)) => {}
             Err(error) => return Err(error.into_api(|| ApiError::concurrency_conflict(name))),
         }
     }
@@ -86,142 +92,55 @@ pub async fn mutate<E: DomainEvent>(
 
 /// Moves a value between two model types that share a JSON shape but not a Rust type.
 #[allow(dead_code, reason = "only models whose field types differ between command, event and state use it")]
-pub fn convert<T: serde::Serialize, U: serde::de::DeserializeOwned + Default>(value: &T) -> U {
-    serde_json::to_value(value).ok().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()
+pub fn convert<T: serde::Serialize, U: serde::de::DeserializeOwned>(value: &T) -> Option<U> {
+    serde_json::to_value(value).ok().and_then(|v| serde_json::from_value(v).ok())
 }
 
-/// M2 `assert_safe_id`: a caller-assigned id is one subject segment of the alphabet both stores
-/// take (EventSourcingDB refuses `.`, `~` and every other sign): ASCII letters, digits, `_`, `-`.
+/// Below what every store takes in a subject and an index.
+pub const MAX_ID_LENGTH: usize = 200;
+
+/// The one subject segment both stores take: ASCII letters, digits, `_` and `-`.
+fn safe_id(id: &Value) -> Option<&str> {
+    id.as_str().filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+}
+
+/// M2 `assert_safe_id`: the id a caller gives a create, as the JSON value it sent.
 #[allow(dead_code, reason = "a model whose creates all mint their id checks none")]
-pub fn assert_safe_id(id: &str) -> Result<(), ApiError> {
-    let safe = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
-    if id.is_empty() || !id.chars().all(safe) {
-        return Err(ApiError::invalid_id());
-    }
-    Ok(())
+pub fn assert_safe_id(id: &Value) -> Result<&str, ApiError> {
+    safe_id(id).ok_or_else(ApiError::invalid_id)
 }
 
-/// Against the live store, only when its test variable names one; otherwise each test passes empty.
-#[cfg(test)]
-mod reactions {
-    use serde::{Deserialize, Serialize};
+/// The id a mutate reads its subject by: an unsafe one is empty, and the empty subject has no events.
+#[allow(dead_code, reason = "a model without mutate commands reads none")]
+pub fn subject_id(id: Option<&Value>) -> &str {
+    id.and_then(safe_id).unwrap_or_default()
+}
 
-    use super::{DomainEvent, create, minted_id, mutate};
-    use crate::store::test_store;
+/// A JSON schema of the model, parsed on its first use.
+macro_rules! schema {
+    ($text:expr) => {
+        std::sync::LazyLock::new(|| serde_json::from_str($text).expect("a schema of the model"))
+    };
+}
+pub(crate) use schema;
 
-    #[derive(Debug, Serialize, Deserialize)]
-    #[serde(tag = "type", content = "payload")]
-    enum Counted {
-        #[serde(rename = "io.esdm.test.counted.opened")]
-        Opened { by: i64 },
-        #[serde(rename = "io.esdm.test.counted.raised")]
-        Raised { by: i64 },
-    }
+/// The places where an event's payload leaves the schema of its type; a type no aggregate here emits has none.
+pub fn payload_issues(ty: &str, payload: &Value) -> Vec<Issue> {
+    crate::event_schema(ty).map(|schema| shape(payload, schema)).unwrap_or_default()
+}
 
-    impl DomainEvent for Counted {}
-
-    fn raise(_: &[Counted]) -> Result<Vec<Counted>, crate::error::DomainError> {
-        Ok(vec![Counted::Raised { by: 1 }])
-    }
-
-    fn fresh(name: &str) -> String {
-        format!("{name}:{}:0", uuid::Uuid::new_v4())
-    }
-
-    #[test]
-    fn a_reaction_mints_the_same_id_on_every_replay_and_a_request_a_new_one_each_time() {
-        // A random id per run made a replayed create a second aggregate.
-        assert_eq!(minted_id(Some("policy_stock_first_copy_1:41:0")), minted_id(Some("policy_stock_first_copy_1:41:0")));
-        assert_ne!(minted_id(Some("policy_stock_first_copy_1:41:0")), minted_id(Some("policy_stock_first_copy_1:42:0")));
-        assert_ne!(minted_id(Some("policy_stock_first_copy_1:41:0")), minted_id(Some("policy_open_loan_1:41:0")));
-        assert_ne!(minted_id(None), minted_id(None));
-        assert!(uuid::Uuid::parse_str(&minted_id(Some("loan-watch:l-1:7:0"))).is_ok());
-        // The family mints in the URL namespace, so every generator names a reaction's subject alike.
-        assert_eq!(minted_id(Some("x")), uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, b"x").to_string());
-    }
-
-    #[test]
-    fn a_create_nothing_caused_mints_a_uuid_v7_and_a_later_one_sorts_later() {
-        let ids: Vec<String> = (0..200).map(|_| minted_id(None)).collect();
-        for id in &ids {
-            let parsed = uuid::Uuid::parse_str(id).expect("a UUID");
-            assert_eq!((parsed.get_version_num(), parsed.get_variant(), parsed.hyphenated().to_string()), (7, uuid::Variant::RFC4122, id.clone()));
-        }
-        assert!(ids.windows(2).all(|pair| pair[0] < pair[1]), "a later minted id sorts after an earlier one: {ids:?}");
-        assert_eq!(uuid::Uuid::parse_str(&minted_id(Some("x"))).unwrap().get_version_num(), 5);
-    }
-
-    #[tokio::test]
-    async fn a_replayed_reaction_mutates_its_subject_once() {
-        let Some(store) = test_store().await else { return };
-        let subject = format!("/counted/{}", uuid::Uuid::new_v4());
-        create(&store, &subject, &[Counted::Opened { by: 0 }], "c", None).await.unwrap();
-        let causation = fresh("policy.raise");
-        // The crash window: the command is stored, the cursor is not, so the restart sends it again.
-        for _ in 0..3 {
-            mutate(&store, &subject, "raise", "c", Some(&causation), raise).await.unwrap();
-        }
-        assert_eq!(store.load::<Counted>(&subject).await.unwrap().events.len(), 2, "the replay wrote again");
-        // Another event's reaction writes, and so does every request from outside.
-        mutate(&store, &subject, "raise", "c", Some(&fresh("policy.raise")), raise).await.unwrap();
-        mutate(&store, &subject, "raise", "c", None, raise).await.unwrap();
-        mutate(&store, &subject, "raise", "c", None, raise).await.unwrap();
-        assert_eq!(store.load::<Counted>(&subject).await.unwrap().events.len(), 5);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_reaction_sent_twice_at_once_still_writes_once() {
-        let Some(store) = test_store().await else { return };
-        let subject = format!("/counted/{}", uuid::Uuid::new_v4());
-        create(&store, &subject, &[Counted::Opened { by: 0 }], "c", None).await.unwrap();
-        let causation = fresh("loan-watch:l-1");
-        // A check outside the append's own condition would let two senders both pass it.
-        let sends = (0..6).map(|_| {
-            let (store, subject, causation) = (store.clone(), subject.clone(), causation.clone());
-            tokio::spawn(async move { mutate(&store, &subject, "raise", "c", Some(&causation), raise).await })
-        });
-        for sent in futures::future::join_all(sends).await {
-            sent.unwrap().expect("the loser of the race finds the winner's event and is done");
-        }
-        assert_eq!(store.load::<Counted>(&subject).await.unwrap().events.len(), 2);
-    }
-
-    #[tokio::test]
-    async fn a_replayed_reaction_creates_its_subject_once_and_a_taken_id_stays_a_refusal() {
-        let Some(store) = test_store().await else { return };
-        let causation = fresh("policy.open");
-        let subject = format!("/counted/{}", minted_id(Some(&causation)));
-        for _ in 0..2 {
-            create(&store, &subject, &[Counted::Opened { by: 1 }], "c", Some(&causation)).await.expect("the replay answers like the first run");
-        }
-        let loaded = store.load::<Counted>(&subject).await.unwrap();
-        assert_eq!((loaded.events.len(), loaded.caused_by(Some(&causation))), (1, true));
-        // Only its own replay is done: another cause, or a request, on the subject meets a taken identity.
-        for other in [Some(fresh("policy.open")), None] {
-            let refused = create(&store, &subject, &[Counted::Opened { by: 2 }], "c", other.as_deref()).await.unwrap_err();
-            assert_eq!(refused.to_http().1["details"]["errorCode"], "SUBJECT_NOT_PRISTINE", "{refused:?}");
-        }
-        assert_eq!(store.load::<Counted>(&subject).await.unwrap().events.len(), 1);
+/// M2 `check_payload`: an event its own readers could not decode is never stored.
+pub fn check_payload(ty: &str, payload: &Value) -> Result<(), ApiError> {
+    match payload_issues(ty, payload) {
+        found if found.is_empty() => Ok(()),
+        found => Err(ApiError::schema_mismatch(format!("{ty} does not fit its schema: {}", told(&found)))),
     }
 }
 
-#[cfg(test)]
-mod safe_ids {
-    use super::assert_safe_id;
-
-    #[test]
-    fn a_caller_assigned_id_holds_only_letters_digits_underscore_and_hyphen() {
-        for safe in ["a", "A-9_z", "_", "-", "550e8400-e29b-41d4-a716-446655440000"] {
-            assert!(assert_safe_id(safe).is_ok(), "{safe:?} was refused");
-        }
-        for unsafe_id in ["", ".", "..", "a.b", "a~b", "a:b", "a@b", "a+b", "a=b", "a'b", "a/b", "a b", "ü", "a?b", "a%2Fb", "a\u{0}"] {
-            let (status, body) = assert_safe_id(unsafe_id).expect_err(unsafe_id).to_http();
-            assert_eq!(status.as_u16(), 400, "{unsafe_id:?}");
-            assert_eq!(
-                (&body["error"], &body["message"], &body["details"]["errorCode"]),
-                (&serde_json::json!("INVALID_INPUT"), &serde_json::json!("The id may only hold letters, digits and . _ ~ -"), &serde_json::json!("INVALID_ID")),
-                "{unsafe_id:?}"
-            );
-        }
+/// Whether a stored event can be read: one that breaks its schema is a failed attempt, never a row or a command.
+pub fn readable(id: &str, ty: &str, payload: &Value) -> Result<(), String> {
+    match payload_issues(ty, payload) {
+        found if found.is_empty() => Ok(()),
+        found => Err(format!("event {id} ({ty}) breaks its schema: {}", told(&found))),
     }
 }

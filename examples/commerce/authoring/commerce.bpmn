@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  Commerce — a "big" BPMN model exercising the full BPMN → ESDM 2.0 path (0003):
+  Commerce — a "big" BPMN model exercising the full BPMN → ESDM 2.0 path (2001):
     • two pools          → two bounded contexts + aggregates (Sales/order, Warehouse/shipment)
     • a message flow     → an ESDM policy (order approved ⇒ register a shipment)
     • XOR-on-data flow   → [0002] FEEL guards (approve when paidAmount >= total; dispatch when weight > 0)

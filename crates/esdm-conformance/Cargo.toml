@@ -24,3 +24,7 @@ sha2 = "0.11"
 # Plain http to localhost only, so no TLS stack.
 ureq = { version = "3.5.2", default-features = false }
 yaml-rust2 = "0.13.2"
+
+[dev-dependencies]
+esdm-model.workspace = true
+esdm2rust = { path = "../esdm2rust" }

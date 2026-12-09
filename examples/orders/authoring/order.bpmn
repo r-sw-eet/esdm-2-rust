@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  Order fulfilment, authored as BPMN (the human source of truth for proposal 0003).
+  Order fulfilment, authored as BPMN (the human source of truth for proposal 2001).
   `esdmgen bpmn:map examples/orders` decomposes this into ESDM core + a 0001 state
   machine + a 0002 FEEL guard. esdm: extension hints carry what BPMN cannot
   express (aggregate state names, field types); the lifecycle/guards are derived

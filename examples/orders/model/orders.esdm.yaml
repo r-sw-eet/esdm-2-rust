@@ -1,7 +1,7 @@
 apiVersion: schema.esdm.io/core/v1
 kind: domain
 name: orders
-description: 'Generated from a BPMN model (proposal 0003).'
+description: 'Generated from a BPMN model (proposal 2001).'
 ---
 apiVersion: schema.esdm.io/core/v1
 kind: bounded-context
@@ -37,6 +37,11 @@ state:
     - customerName
     - total
     - paidAmount
+invariants:
+  - name: an-unpaid-order-cannot-ship
+    rule: an unpaid order cannot ship
+  - name: an-order-underpaid-below-its-total-cannot-ship
+    rule: an order underpaid below its total cannot ship
 ---
 apiVersion: schema.esdm.io/core/v1
 kind: event

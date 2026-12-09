@@ -75,7 +75,7 @@ scenarios:
       command: ship-order
       data: { id: "a1a1a1a1-a1a1-a1a1-a1a1-a1a1a1a1a1a1" }
     then:
-      rejection: { reason: an unpaid order cannot ship }
+      rejection: { invariant: an-unpaid-order-cannot-ship }
 
   # FEEL guard: ship-order admits `when paidAmount >= total`; here 50 < 100.
   - name: reject-shipping-an-underpaid-order
@@ -88,4 +88,4 @@ scenarios:
       command: ship-order
       data: { id: "a1a1a1a1-a1a1-a1a1-a1a1-a1a1a1a1a1a1" }
     then:
-      rejection: { reason: an order underpaid below its total cannot ship }
+      rejection: { invariant: an-order-underpaid-below-its-total-cannot-ship }

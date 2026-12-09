@@ -1,0 +1,218 @@
+apiVersion: schema.esdm.io/core/v1
+kind: domain
+name: directory
+description: >-
+  A regional company directory. Visitors filter companies by district and branch, sort them by
+  name or by the day they were listed, and page through the result. A company page is found by
+  its slug.
+---
+apiVersion: schema.esdm.io/core/v1
+kind: bounded-context
+name: listing
+scope:
+  domain: directory
+---
+apiVersion: schema.esdm.io/core/v1
+kind: aggregate
+name: company
+scope:
+  domain: directory
+  boundedContext: listing
+identifiedBy:
+  source: state
+  field: id
+state:
+  type: object
+  properties:
+    id: { type: string }
+    slug: { type: string }
+    name: { type: string }
+  required: [id, slug, name]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: listed
+scope:
+  domain: directory
+  boundedContext: listing
+  aggregate: company
+data:
+  type: object
+  properties:
+    id: { type: string }
+    slug: { type: string }
+    name: { type: string }
+    district: { type: string }
+    branchCodes:
+      type: array
+      items: { type: string }
+    listedOn: { type: string, format: date }
+  required: [id, slug, name, district, branchCodes, listedOn]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: renamed
+scope:
+  domain: directory
+  boundedContext: listing
+  aggregate: company
+data:
+  type: object
+  properties:
+    id: { type: string }
+    name: { type: string }
+  required: [id, name]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: list-company
+scope:
+  domain: directory
+  boundedContext: listing
+  aggregate: company
+data:
+  type: object
+  properties:
+    slug: { type: string }
+    name: { type: string }
+    district: { type: string }
+    branchCodes:
+      type: array
+      items: { type: string }
+    listedOn: { type: string, format: date }
+  required: [slug, name, district, branchCodes, listedOn]
+publishes: [listed]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: rename-company
+scope:
+  domain: directory
+  boundedContext: listing
+  aggregate: company
+data:
+  type: object
+  properties:
+    id: { type: string }
+    name: { type: string }
+  required: [id, name]
+publishes: [renamed]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: read-model
+name: companies
+scope:
+  domain: directory
+  boundedContext: listing
+paradigm: tabular
+schema:
+  type: object
+  properties:
+    id: { type: string }
+    slug: { type: string }
+    name: { type: string }
+    district: { type: string }
+    branchCodes:
+      type: array
+      items: { type: string }
+    listedOn: { type: string, format: date }
+  required: [id, slug, name, district, branchCodes, listedOn]
+projections:
+  - boundedContext: listing
+    aggregate: company
+    event: listed
+    rule: Insert a row with id, slug, name, district, branchCodes and listedOn.
+  - boundedContext: listing
+    aggregate: company
+    event: renamed
+    rule: Set name to the event's name.
+---
+# Proposal 0008: the constraints are FEEL selectors (proposal 0002), declared by the `lang`
+# annotation. A constraint whose parameter is absent from the request is skipped.
+apiVersion: schema.esdm.io/core/v1
+kind: query
+name: find-companies
+description: >-
+  The directory list. Every filter is optional. Without a filter, the query pages through all
+  companies.
+metadata:
+  annotations:
+    esdm-extensions.io/lang: feel
+scope:
+  domain: directory
+  boundedContext: listing
+readModel: companies
+parameters:
+  type: object
+  properties:
+    districts:
+      type: array
+      items: { type: string }
+    branch: { type: string }
+    branches:
+      type: array
+      items: { type: string }
+    sort:
+      type: string
+      enum: [name, -listedOn]
+      default: name
+    page: { type: integer, minimum: 1, default: 1 }
+    pageSize: { type: integer, minimum: 1, maximum: 50, default: 15 }
+constraints:
+  - name: in-districts
+    rule: list contains(districts, row.district)
+  - name: in-branch
+    rule: list contains(row.branchCodes, branch)
+  - name: in-any-branch
+    rule: some code in row.branchCodes satisfies list contains(branches, code)
+result:
+  type: array
+  items:
+    type: object
+---
+# A map shows a pin for every match, so this query allows far larger pages than the list.
+apiVersion: schema.esdm.io/core/v1
+kind: query
+name: map-companies
+metadata:
+  annotations:
+    esdm-extensions.io/lang: feel
+scope:
+  domain: directory
+  boundedContext: listing
+readModel: companies
+parameters:
+  type: object
+  properties:
+    districts:
+      type: array
+      items: { type: string }
+    pageSize: { type: integer, minimum: 1, maximum: 5000, default: 5000 }
+constraints:
+  - name: in-districts
+    rule: list contains(districts, row.district)
+result:
+  type: array
+  items:
+    type: object
+---
+apiVersion: schema.esdm.io/core/v1
+kind: query
+name: get-company-by-slug
+metadata:
+  annotations:
+    esdm-extensions.io/lang: feel
+scope:
+  domain: directory
+  boundedContext: listing
+readModel: companies
+parameters:
+  type: object
+  properties:
+    slug: { type: string }
+  required: [slug]
+constraints:
+  - name: by-slug
+    rule: row.slug = slug
+result:
+  type: object

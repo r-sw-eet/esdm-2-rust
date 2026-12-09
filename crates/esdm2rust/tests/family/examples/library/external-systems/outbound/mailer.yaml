@@ -1,0 +1,25 @@
+system: mailer
+base-url: https://api.mailer.example/v1
+auth:
+  kind: bearer
+  env: MAILER_API_KEY
+calls:
+  send-reminder:
+    method: POST
+    path: /messages
+    body:
+      to:
+        type: string
+        from: event.email
+      template:
+        type: string
+        value: loan-reminder
+      title:
+        type: string
+        from: event.title
+      dueAt:
+        type: string
+        from: event.dueAt
+    retry:
+      times: 3
+      backoff: 1s

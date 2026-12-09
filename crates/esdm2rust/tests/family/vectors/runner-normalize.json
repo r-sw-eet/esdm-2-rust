@@ -1,0 +1,24 @@
+{
+  "suite": "runner-normalize",
+  "function": "conformance runner, step 6",
+  "description": "One observed answer: the endpoint, whether its query declares a sort, the captured ids by name and the body. The value is the normalized body that goes into the golden file.",
+  "cases": [
+    {"id":"snake-keys","input":{"endpoint":"GET tasks/list-tasks","sorted":false,"captures":{},"body":{"order_id":"snake_value","items_left":3,"customerName":"A"}},"expect":{"value":{"orderId":"snake_value","itemsLeft":3,"customerName":"A"}}},
+    {"id":"nested-keys","input":{"endpoint":"GET tasks/list-tasks","sorted":false,"captures":{},"body":{"meta":{"created_at":null},"rows":[{"line_no":1}]}},"expect":{"value":{"meta":{"createdAt":null},"rows":[{"lineNo":1}]}}},
+    {"id":"digit-after-underscore","input":{"endpoint":"GET tasks/list-tasks","sorted":false,"captures":{},"body":{"paid_amount_2":1}},"expect":{"value":{"paidAmount2":1}}},
+    {"id":"leading-underscore","input":{"endpoint":"GET tasks/list-tasks","sorted":false,"captures":{},"body":{"_id":"x"}},"expect":{"value":{"Id":"x"}}},
+    {"id":"rows-are-sorted","input":{"endpoint":"GET tasks/list-tasks","sorted":false,"captures":{},"body":[{"title":"b","id":"2"},{"title":"a","id":"1"}]},"expect":{"value":[{"title":"a","id":"1"},{"title":"b","id":"2"}]}},
+    {"id":"sorted-by-keys-in-order-not-as-sent","input":{"endpoint":"GET tasks/list-tasks","sorted":false,"captures":{},"body":[{"title":"a","id":"2"},{"id":"1","title":"b"}]},"expect":{"value":[{"id":"1","title":"b"},{"title":"a","id":"2"}]}},
+    {"id":"nested-lists-keep-their-order","input":{"endpoint":"GET tasks/list-tasks","sorted":false,"captures":{},"body":[{"id":"1","tags":["z","a"]}]},"expect":{"value":[{"id":"1","tags":["z","a"]}]}},
+    {"id":"captured-value-at-any-depth","input":{"endpoint":"GET tasks/list-tasks","sorted":false,"captures":{"T1":"abc","T2":"def"},"body":{"id":"abc","rows":[{"ref":"def"}],"n":1}},"expect":{"value":{"id":"«T1»","rows":[{"ref":"«T2»"}],"n":1}}},
+    {"id":"part-of-a-text-is-not-masked","input":{"endpoint":"GET tasks/list-tasks","sorted":false,"captures":{"T1":"abc"},"body":{"a":"xabcx"}},"expect":{"value":{"a":"xabcx"}}},
+    {"id":"key-is-not-masked","input":{"endpoint":"GET tasks/list-tasks","sorted":false,"captures":{"T1":"abc"},"body":{"abc":1}},"expect":{"value":{"abc":1}}},
+    {"id":"sorted-after-masking","input":{"endpoint":"GET tasks/list-tasks","sorted":false,"captures":{"A":"zzz","B":"aaa"},"body":[{"id":"aaa"},{"id":"zzz"}]},"expect":{"value":[{"id":"«A»"},{"id":"«B»"}]}},
+    {"id":"items-of-an-unsorted-query","input":{"endpoint":"GET tasks/list-tasks","sorted":false,"captures":{},"body":{"items":[{"n":"b"},{"n":"a"}],"total":2}},"expect":{"value":{"items":[{"n":"a"},{"n":"b"}],"total":2}}},
+    {"id":"items-of-a-sorted-query-keep-their-order","input":{"endpoint":"GET titles/by-name?sort=-name","sorted":true,"captures":{},"body":{"items":[{"n":"b"},{"n":"a"}],"total":2}},"expect":{"value":{"items":[{"n":"b"},{"n":"a"}],"total":2}}},
+    {"id":"events","input":{"endpoint":"GET _dev/events","sorted":false,"captures":{"T1":"id-1","T2":"id-2"},"body":[{"id":"9","aggregate":"Task","aggregate_id":"id-2","event":"todo.task.task_deleted","playhead":2,"recorded_on":"2026-01-01T00:00:00Z","payload":{"task_id":"id-2","title":"x"}},{"id":"1","aggregate":"task","aggregate_id":"id-1","event":"todo.task.task-added","playhead":null,"recorded_on":"2026-01-01T00:00:00Z","payload":{"id":"id-1"}}]},"expect":{"value":[{"aggregate":"task","aggregateId":"«T2»","event":"task-deleted","playhead":2,"payload":{"taskId":"«T2»","title":"x"}},{"aggregate":"task","aggregateId":"«T1»","event":"task-added","playhead":null,"payload":{"id":"«T1»"}}]}},
+    {"id":"plain-text-body","input":{"endpoint":"GET tasks/list-tasks","sorted":false,"captures":{},"body":"ok"},"expect":{"value":"ok"}},
+    {"id":"null-body","input":{"endpoint":"GET tasks/list-tasks","sorted":false,"captures":{},"body":null},"expect":{"value":null}},
+    {"id":"empty-list","input":{"endpoint":"GET tasks/list-tasks","sorted":false,"captures":{},"body":[]},"expect":{"value":[]}}
+  ]
+}

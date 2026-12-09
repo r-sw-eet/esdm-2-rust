@@ -42,6 +42,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = Router::new()
         .merge(tasks::router())
         .merge(dev::router())
+        .route("/health/ready", axum::routing::get(|| async { axum::Json(serde_json::json!({ "ready": true })) }))
         .layer(CorsLayer::very_permissive())
         .with_state(AppState { store, db });
 

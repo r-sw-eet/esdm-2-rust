@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  Manufacturing, authored as BPMN (proposal 0003). A manufacturer's website takes
+  Manufacturing, authored as BPMN (proposal 2001). A manufacturer's website takes
   requests (RFQs); each one is answered with a quote (Angebot):
     two pools      -> two bounded contexts + aggregates (Intake/request, Quoting/quote)
     a message flow -> the policy draft-quote-on-request (a submitted request drafts a quote)

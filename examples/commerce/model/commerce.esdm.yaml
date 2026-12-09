@@ -1,7 +1,7 @@
 apiVersion: schema.esdm.io/core/v1
 kind: domain
 name: commerce
-description: 'Generated from a BPMN model (proposal 0003).'
+description: 'Generated from a BPMN model (proposal 2001).'
 ---
 apiVersion: schema.esdm.io/core/v1
 kind: bounded-context
@@ -37,6 +37,11 @@ state:
     - customer
     - total
     - paidAmount
+invariants:
+  - name: an-unpaid-order-cannot-be-approved
+    rule: an unpaid order cannot be approved
+  - name: an-order-underpaid-below-its-total-cannot-be-approved
+    rule: an order underpaid below its total cannot be approved
 ---
 apiVersion: schema.esdm.io/core/v1
 kind: event
@@ -320,6 +325,11 @@ state:
     - id
     - orderId
     - weight
+invariants:
+  - name: an-unpacked-shipment-cannot-be-dispatched
+    rule: an unpacked shipment cannot be dispatched
+  - name: a-shipment-with-no-weight-cannot-be-dispatched
+    rule: a shipment with no weight cannot be dispatched
 ---
 apiVersion: schema.esdm.io/core/v1
 kind: event

@@ -4,9 +4,9 @@
 //! compose stack, fire the scenario, normalize the observations and diff them against the golden
 //! answers. Generation is injected through [`Generate`], or skipped with [`AppSource::Prebuilt`].
 
-mod compose;
+pub mod compose;
 pub mod differ;
-mod http;
+pub mod http;
 pub mod mock;
 pub mod normalize;
 pub mod registry;

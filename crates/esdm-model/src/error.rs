@@ -14,12 +14,15 @@ pub enum ModelError {
         source: std::io::Error,
     },
     /// A file is not valid YAML.
-    #[error("invalid YAML in {path}: {message}")]
-    Yaml { path: PathBuf, message: String },
+    #[error("{path}: {message}")]
+    Yaml { path: String, message: String },
     /// No document of kind `domain` was found.
     #[error("Model contains no `domain` document.")]
     NoDomain,
+    /// An app has one domain.
+    #[error("the model has {} domains ({}), an app has one", .0.len(), .0.join(", "))]
+    SeveralDomains(Vec<String>),
     /// A lifecycle annotation holds something other than create, mutate or delete.
-    #[error("\"{0}\" is not a valid lifecycle")]
-    InvalidLifecycle(String),
+    #[error("{name}: \"{lifecycle}\" is not a valid lifecycle (create, mutate or delete)")]
+    InvalidLifecycle { name: String, lifecycle: String },
 }

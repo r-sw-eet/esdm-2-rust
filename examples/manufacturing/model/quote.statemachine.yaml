@@ -19,6 +19,7 @@ transitions:                 # evolve
   - { on: quote-sent, to: sent }
   - { on: quote-accepted, to: accepted }
   - { on: quote-rejected, to: rejected }
+neutral: [quote-priced]      # changes data, never the state
 admits:                      # decide (state) + FEEL guard (data/temporal)
   - { command: price-quote, from: [drafted, sent] }
   # `starts with` and `contains` exercise call arguments; Q1's product is "flux capacitor"

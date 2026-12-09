@@ -14,6 +14,7 @@ states:
 transitions:                 # evolve: events advance the lifecycle
   - { on: task-added, to: open }
   - { on: task-deleted, to: deleted }
+neutral: [task-renamed, task-completion-changed]
 admits:                      # decide: a deleted task admits nothing
   - { command: rename-task, from: [open] }
   - { command: set-completion, from: [open] }

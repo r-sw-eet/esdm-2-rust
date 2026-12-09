@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const APPS: [&str; 11] = ["commerce", "directory", "external-systems", "factory", "library", "manufacturing", "orders", "search", "todo", "trials", "users"];
+const APPS: [&str; 12] = ["commerce", "courses", "directory", "external-systems", "factory", "library", "manufacturing", "orders", "search", "todo", "trials", "users"];
 
 fn files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut out = BTreeMap::new();
@@ -35,6 +35,7 @@ fn generate(app: &str, target: &str, out: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     files(out)
 }
 
+// blueprint-test: P1001-5.generation-is-deterministic
 #[test]
 fn two_generator_processes_write_the_same_bytes() {
     let scratch = std::env::temp_dir().join(format!("esdmgen-stable-{}", std::process::id()));

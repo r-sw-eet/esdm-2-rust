@@ -4,16 +4,20 @@
 //! against a model's fields, and [`Emitter`] compiles it to Rust over [`RUNTIME_SOURCE`].
 
 mod ast;
+mod check;
 mod emit;
 mod error;
 mod hints;
 mod lexer;
 mod mapping;
 mod parser;
+#[path = "../runtime/feel_runtime.rs"]
+mod runtime;
 mod scope;
 mod validate;
 
 pub use ast::{Node, Op};
+pub use check::{Known, Names, Time, Type, Wanted, check, check_mapping, mismatch, read, reads_clock, schema_type};
 pub use emit::{Emitter, duration_days};
 pub use error::{EmitError, ParseError, ValidationError};
 pub use hints::{FieldHint, hints};

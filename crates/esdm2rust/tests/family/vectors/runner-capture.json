@@ -1,0 +1,18 @@
+{
+  "suite": "runner-capture",
+  "function": "conformance runner, step 4",
+  "description": "A step of a scenario, the answer it got and the captures before it. The value is the captures after it.",
+  "cases": [
+    {"id":"post-with-capture","input":{"captures":{},"step":{"name":"s","post":"tasks/add-task","capture":"T1"},"answer":{"id":"a"}},"expect":{"value":{"T1":"a"}}},
+    {"id":"post-without-capture-uses-the-step-name","input":{"captures":{},"step":{"name":"s","post":"tasks/add-task"},"answer":{"id":"a"}},"expect":{"value":{"s":"a"}}},
+    {"id":"post-keeps-a-known-id","input":{"captures":{"T1":"a"},"step":{"name":"s","post":"tasks/add-task"},"answer":{"id":"a"}},"expect":{"value":{"T1":"a"}}},
+    {"id":"post-without-an-id","input":{"captures":{},"step":{"name":"s","post":"tasks/add-task","capture":"T1"},"answer":{"error":"CONFLICT"}},"expect":{"value":{}}},
+    {"id":"post-with-a-number-id","input":{"captures":{},"step":{"name":"s","post":"tasks/add-task","capture":"T1"},"answer":{"id":7}},"expect":{"value":{}}},
+    {"id":"get-takes-the-first-free-row-in-canonical-order","input":{"captures":{"Q1":"a"},"step":{"name":"s","get":"tasks/list-tasks","capture":"Q2"},"answer":[{"id":"c"},{"id":"b"},{"id":"a"}]},"expect":{"value":{"Q1":"a","Q2":"b"}}},
+    {"id":"get-reads-an-items-answer","input":{"captures":{},"step":{"name":"s","get":"tasks/list-tasks","capture":"Q1"},"answer":{"items":[{"id":"b"},{"id":"a"}],"total":2}},"expect":{"value":{"Q1":"a"}}},
+    {"id":"get-uses-capture-field","input":{"captures":{},"step":{"name":"s","get":"tasks/list-tasks","capture":"Q1","capture_field":"loanId"},"answer":[{"id":"x","loanId":"l1"}]},"expect":{"value":{"Q1":"l1"}}},
+    {"id":"get-with-every-row-taken","input":{"captures":{"Q1":"a"},"step":{"name":"s","get":"tasks/list-tasks","capture":"Q2"},"answer":[{"id":"a"}]},"expect":{"value":{"Q1":"a"}}},
+    {"id":"get-without-rows","input":{"captures":{},"step":{"name":"s","get":"tasks/list-tasks","capture":"Q1"},"answer":[]},"expect":{"value":{}}},
+    {"id":"get-without-capture","input":{"captures":{},"step":{"name":"s","get":"tasks/list-tasks"},"answer":[{"id":"a"}]},"expect":{"value":{}}}
+  ]
+}

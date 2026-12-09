@@ -196,14 +196,14 @@ divergences:
     }
 
     #[test]
-    fn the_real_registry_masks_nothing_for_rust() {
+    fn the_real_registry_masks_the_playhead_of_eventsourcingdb_only() {
         let path = crate::default_extensions_dir().join("conformance/registry.yaml");
         if !path.is_file() {
             return;
         }
         let registry = Registry::load(&path).unwrap();
         assert!(!registry.entries.is_empty());
-        assert!(registry.find("GET _dev/events#events", "body[0].playhead", "rust").is_none());
-        assert!(registry.find("GET _dev/events#events", "body[0].playhead", "opencqrs").is_some());
+        assert!(registry.find("GET _dev/events#events", "body[0].playhead", "rust-postgres").is_none());
+        assert!(registry.find("GET _dev/events#events", "body[0].playhead", "rust").is_some());
     }
 }

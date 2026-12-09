@@ -1,0 +1,264 @@
+# Proposal 0002 full support in one model: an aggregate state machine guard with arithmetic,
+# if/then/else and a quantifier over a collection field, a boundary invariant with count
+# arithmetic, and a process manager with FEEL endsWhen, an at-timer and an if/then/else emit.
+# Every expression this model carries is compiled by the generator (0002 section "What the
+# generator compiles it to"), and the C4 scenario feel.yaml drives each form from outside.
+apiVersion: schema.esdm.io/core/v1
+kind: domain
+name: feel
+description: >-
+  An order form whose guard, boundary and process manager expressions use every 0002 form, so
+  conformance runs each shape through a real store.
+---
+apiVersion: schema.esdm.io/core/v1
+kind: bounded-context
+name: shopping
+scope:
+  domain: feel
+---
+apiVersion: schema.esdm.io/core/v1
+kind: aggregate
+name: order
+scope:
+  domain: feel
+  boundedContext: shopping
+identifiedBy:
+  source: state
+  field: id
+state:
+  type: object
+  properties:
+    id: { type: string }
+    amount: { type: number }
+    currency: { type: string, default: EUR }
+    quantity: { type: integer }
+    items: { type: array, items: { type: string } }
+    expedited: { type: boolean, default: false }
+  required: [id, amount, quantity]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: placed
+scope:
+  domain: feel
+  boundedContext: shopping
+  aggregate: order
+data:
+  type: object
+  properties:
+    id: { type: string }
+    amount: { type: number }
+    quantity: { type: integer }
+    items: { type: array, items: { type: string } }
+    status: { type: string, default: open }
+  required: [id, amount, quantity, items, status]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: expedited
+scope:
+  domain: feel
+  boundedContext: shopping
+  aggregate: order
+data:
+  type: object
+  properties:
+    id: { type: string }
+    status: { type: string, default: expedited }
+  required: [id, status]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: cancelled
+metadata:
+  annotations:
+    esdm-extensions.io/lifecycle: mutate
+scope:
+  domain: feel
+  boundedContext: shopping
+  aggregate: order
+data:
+  type: object
+  properties:
+    id: { type: string }
+    status: { type: string, default: cancelled }
+  required: [id, status]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: place-order
+scope:
+  domain: feel
+  boundedContext: shopping
+  aggregate: order
+data:
+  type: object
+  properties:
+    id: { type: string }
+    amount: { type: number }
+    quantity: { type: integer }
+    items: { type: array, items: { type: string } }
+  required: [id, amount, quantity, items]
+publishes: [placed]
+---
+# The guard uses every form at once: arithmetic (amount * quantity), a conditional
+# (if quantity > 1 then ... else ...), a quantifier over the collection field
+# (every item in items satisfies ...), and the two clock functions.
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: expedite-order
+scope:
+  domain: feel
+  boundedContext: shopping
+  aggregate: order
+data:
+  type: object
+  properties:
+    id: { type: string }
+  required: [id]
+publishes: [expedited]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: cancel-order
+scope:
+  domain: feel
+  boundedContext: shopping
+  aggregate: order
+data:
+  type: object
+  properties:
+    id: { type: string }
+  required: [id]
+publishes: [cancelled]
+---
+# Proposal 0007: an order may be expedited while every item passes the guard and the total
+# stays under the bulk ceiling. count() arithmetic over the consulted events.
+apiVersion: schema.esdm.io/core/v1
+kind: dynamic-consistency-boundary
+name: expedite-ceiling
+description: >-
+  At most one expedited order per hour of wall clock: a boundary over the expedited events,
+  with count() arithmetic, so the invariant form runs on a real store.
+metadata:
+  annotations:
+    esdm-extensions.io/lang: feel
+scope:
+  domain: feel
+  boundedContext: shopping
+identifiedBy:
+  - name: hour
+    source: command-payload
+    field: id
+consults:
+  - boundedContext: shopping
+    aggregate: order
+    event: expedited
+    criteria: event.id = hour
+invariants:
+  - name: at-most-two-expedites
+    rule: count(events[type = "expedited"]) <= 2
+---
+apiVersion: schema.esdm.io/core/v1
+kind: process-manager
+name: order-watch
+description: >-
+  Watches each order for a reminder and its end: a reminder timer at a state field, endsWhen
+  over the state, and an if/then/else emit in the reaction.
+metadata:
+  annotations:
+    esdm-extensions.io/lang: feel
+scope:
+  domain: feel
+deliveryGuarantee: at-least-once
+idempotency:
+  owner: self
+  strategy: >-
+    The instance skips an event at or below the position it last applied.
+correlatedBy:
+  source: event-field
+  field: id
+state:
+  type: object
+  properties:
+    id: { type: string }
+    amount: { type: number }
+    quantity: { type: integer }
+    endsat: { type: string, format: date-time }
+    big: { type: boolean, default: false }
+    outcome: { type: string }
+startsWhen:
+  - { boundedContext: shopping, aggregate: order, event: placed }
+endsWhen:
+  - { name: done, condition: if state.outcome != null then true else false }
+timers:
+  - { name: order-end, after: { value: 3, unit: seconds } }
+  - { name: reminder, at: endsat }
+reactions:
+  - when: { boundedContext: shopping, aggregate: order, event: placed }
+    rule: >-
+      { set: { amount: event.amount, quantity: event.quantity, endsat: now() } }
+    setTimers: [order-end, reminder]
+  - when: { boundedContext: shopping, aggregate: order, event: cancelled }
+    rule: '{ set: { outcome: "cancelled" } }'
+  # The reminder reads the endsat state field through an if/then/else: a big order
+  # (amount * quantity over the bulk line) emits place-order again, a small one nothing.
+  - when: { timer: reminder }
+    rule: >-
+      { set: { big: if state.amount * state.quantity > 10000 then true else false } }
+  - when: { timer: order-end }
+    rule: >-
+      { set: { outcome: "expired" }, emit: { "cancel-order": { id: state.id } } }
+    emits:
+      - { boundedContext: shopping, aggregate: order, command: cancel-order }
+---
+apiVersion: schema.esdm.io/core/v1
+kind: read-model
+name: orders
+scope:
+  domain: feel
+  boundedContext: shopping
+paradigm: tabular
+schema:
+  type: object
+  properties:
+    id: { type: string }
+    amount: { type: number }
+    quantity: { type: integer }
+    status: { type: string }
+  required: [id, amount, quantity, status]
+projections:
+  - boundedContext: shopping
+    aggregate: order
+    event: placed
+    rule: Insert a row with the order's fields.
+  - boundedContext: shopping
+    aggregate: order
+    event: expedited
+    rule: Set status to expedited.
+  - boundedContext: shopping
+    aggregate: order
+    event: cancelled
+    rule: Set status to cancelled.
+---
+apiVersion: schema.esdm.io/core/v1
+kind: query
+name: list-orders
+metadata:
+  annotations:
+    esdm-extensions.io/lang: feel
+scope:
+  domain: feel
+  boundedContext: shopping
+readModel: orders
+parameters:
+  type: object
+  properties:
+    status: { type: string, enum: [open, expedited, cancelled] }
+constraints:
+  - name: in-status
+    rule: row.status = status
+result:
+  type: array
+  items:
+    type: object

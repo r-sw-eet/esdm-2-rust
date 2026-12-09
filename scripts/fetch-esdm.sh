@@ -14,7 +14,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-VERSION="${ESDM_VERSION:-0.12.0}"
+VERSION="${ESDM_VERSION:-0.15.0}"
 VERSION="${VERSION#v}"
 BASE_URL="https://esdm.s3.fr-par.scw.cloud"
 FORCE=0
@@ -51,14 +51,14 @@ fi
 
 # --- expected checksum (pinned version only) --------------------------------
 sha=""
-if [ "$VERSION" = "0.12.0" ]; then
+if [ "$VERSION" = "0.15.0" ]; then
     case "$asset" in
-        esdm-linux-amd64) sha=635d10c78bb1f1413d65a8a96f0d11e90e8de26e36b8301ff69f101ca8853768 ;;
-        esdm-linux-arm64) sha=2fd3477151aa78d83b65ae83dea6732ea9aa7b4b40d203d096dc264dab3318eb ;;
-        esdm-darwin-amd64) sha=806291ad11b71ebc7f29ce1036d4389828446c2fea28cc0d11843d0df9f5daa5 ;;
-        esdm-darwin-arm64) sha=68ab6e3ccc130f99cc01bc61b22bf8d4facf274fc5521f672c5cc720a3f8db5a ;;
-        esdm-windows-amd64.exe) sha=b598d766e87a6d5b098123c6394ae2af1ccb11220ba311417f343cc69b645019 ;;
-        esdm-windows-arm64.exe) sha=a0a8356f2bf289feccc44b6c789caf70e4cdbece0c1576f2af449f1adf47ac28 ;;
+        esdm-linux-amd64) sha=db76e45729e5318023120143356df461dbddfbedf2108111c0d8b7b595f42a84 ;;
+        esdm-linux-arm64) sha=5076335000631e8701cf07fc610dcc86c806c7422fd86ad68eea27b212820019 ;;
+        esdm-darwin-amd64) sha=b4e0009243fb5ed822fbade6e8f469395227feba95269b1e59afbe33fad14705 ;;
+        esdm-darwin-arm64) sha=ea11a2629447b54a8475b67d30d01215b74fc61fe563c4715119c73d6f823f88 ;;
+        esdm-windows-amd64.exe) sha=0f82f30bbe73f0c68ec6633851599f3a1cf2c1f1e663cb6815b7b13f6abda5e7 ;;
+        esdm-windows-arm64.exe) sha=8cdd0a01f740e4d1833f839ad96865bf202b748c18550659b873ff77a03b39ca ;;
     esac
 fi
 
@@ -82,7 +82,7 @@ fi
 # --- refuse an unpinned version unless told otherwise -----------------------
 if [ -z "$sha" ] && [ "${ESDM_SKIP_VERIFY:-0}" != 1 ]; then
     echo "fetch-esdm: no embedded checksum for esdm v$VERSION/$asset." >&2
-    echo "  Use the pinned version (0.12.0), or set ESDM_SKIP_VERIFY=1 to fetch unverified." >&2
+    echo "  Use the pinned version (0.15.0), or set ESDM_SKIP_VERIFY=1 to fetch unverified." >&2
     exit 1
 fi
 

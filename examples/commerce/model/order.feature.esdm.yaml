@@ -70,7 +70,7 @@ scenarios:
       command: approve-order
       data: { id: "c0000000-0000-0000-0000-000000000001" }
     then:
-      rejection: { reason: an unpaid order cannot be approved }
+      rejection: { invariant: an-unpaid-order-cannot-be-approved }
 
   # FEEL guard: approve-order admits `when paidAmount >= total`; here 50 < 100.
   - name: reject-approving-an-underpaid-order
@@ -83,4 +83,4 @@ scenarios:
       command: approve-order
       data: { id: "c0000000-0000-0000-0000-000000000001" }
     then:
-      rejection: { reason: an order underpaid below its total cannot be approved }
+      rejection: { invariant: an-order-underpaid-below-its-total-cannot-be-approved }

@@ -1,0 +1,16 @@
+apiVersion: schema.esdm.io/state-machine/v1
+kind: state-machine
+name: course-lifecycle
+scope: { domain: courses, boundedContext: enrolment, aggregate: course }
+initial: open
+states:
+  - { name: open }
+  - { name: closed, final: true }
+transitions:
+  - { on: course-opened, to: open }
+  - { on: course-closed, to: closed }
+neutral: [minimum-changed, details-changed]
+admits:
+  - { command: change-minimum, from: [open] }
+  - { command: change-details, from: [open] }
+  - { command: close-course, from: [open] }

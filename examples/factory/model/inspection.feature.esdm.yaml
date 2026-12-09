@@ -69,7 +69,7 @@ scenarios:
       command: pass-inspection
       data: { id: "f0000000-0000-0000-0000-000000000003" }
     then:
-      rejection: { reason: an inspection with no recorded result cannot pass }
+      rejection: { invariant: an-inspection-with-no-recorded-result-cannot-pass }
 
   # FEEL guard: pass-inspection admits `when defects = 0`; here 3 defects were found.
   - name: reject-passing-a-defective-inspection
@@ -82,4 +82,4 @@ scenarios:
       command: pass-inspection
       data: { id: "f0000000-0000-0000-0000-000000000003" }
     then:
-      rejection: { reason: an inspection with open defects cannot pass }
+      rejection: { invariant: an-inspection-with-open-defects-cannot-pass }

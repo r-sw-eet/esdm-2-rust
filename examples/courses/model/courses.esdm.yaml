@@ -1,0 +1,508 @@
+apiVersion: schema.esdm.io/core/v1
+kind: domain
+name: courses
+description: >-
+  A school sells seats in courses. A seat is a fact between a course and a student, not part of either:
+  the booking commands belong to a consistency boundary (proposal 0007, section 8), the course keeps its
+  own invariants (proposal 0002), and one policy bills and tells about every paid seat (proposal 0005).
+---
+apiVersion: schema.esdm.io/core/v1
+kind: bounded-context
+name: enrolment
+scope: { domain: courses }
+---
+apiVersion: schema.esdm.io/core/v1
+kind: bounded-context
+name: office
+scope: { domain: courses }
+---
+# The invariants are FEEL: every write to a course is checked on the state it would lead to.
+apiVersion: schema.esdm.io/core/v1
+kind: aggregate
+name: course
+metadata:
+  annotations:
+    esdm-extensions.io/lang: feel
+scope: { domain: courses, boundedContext: enrolment }
+identifiedBy: { source: state, field: id }
+state:
+  type: object
+  properties:
+    id: { type: string }
+    title: { type: string }
+    seats: { type: integer }
+    minimum: { type: integer }
+    details: { type: object, description: 'Open: whatever the school writes down, kept as it is.' }
+  required: [id, title, seats, minimum]
+invariants:
+  - name: a-course-has-seats
+    rule: seats >= 1
+  - name: the-minimum-fits-the-seats
+    rule: minimum >= 0 and minimum <= seats
+---
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: course-opened
+scope: { domain: courses, boundedContext: enrolment, aggregate: course }
+data:
+  type: object
+  properties:
+    id: { type: string }
+    title: { type: string }
+    seats: { type: integer }
+    minimum: { type: integer }
+    status: { type: string, default: open }
+    details: { type: object, description: 'Open: whatever the school writes down, kept as it is.' }
+  required: [id, title, seats, minimum, status]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: minimum-changed
+scope: { domain: courses, boundedContext: enrolment, aggregate: course }
+data:
+  type: object
+  properties:
+    id: { type: string }
+    minimum: { type: integer }
+  required: [id, minimum]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: details-changed
+scope: { domain: courses, boundedContext: enrolment, aggregate: course }
+data:
+  type: object
+  properties:
+    id: { type: string }
+    details: { type: object }
+  required: [id, details]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: course-closed
+scope: { domain: courses, boundedContext: enrolment, aggregate: course }
+data:
+  type: object
+  properties:
+    id: { type: string }
+    status: { type: string, default: closed }
+  required: [id, status]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: open-course
+scope: { domain: courses, boundedContext: enrolment, aggregate: course }
+data:
+  type: object
+  properties:
+    title: { type: string, minLength: 1, maxLength: 80 }
+    seats: { type: integer }
+    minimum: { type: integer, default: 0 }
+    details: { type: object, description: 'Open: whatever the school writes down, kept as it is.' }
+  required: [title, seats]
+publishes: [course-opened]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: change-minimum
+scope: { domain: courses, boundedContext: enrolment, aggregate: course }
+data:
+  type: object
+  properties:
+    id: { type: string }
+    minimum: { type: integer }
+  required: [id, minimum]
+publishes: [minimum-changed]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: change-details
+scope: { domain: courses, boundedContext: enrolment, aggregate: course }
+data:
+  type: object
+  properties:
+    id: { type: string }
+    details: { type: object }
+  required: [id, details]
+publishes: [details-changed]
+---
+# Two events of one command: both are stored in one write, or none is.
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: close-course
+metadata:
+  annotations:
+    esdm-extensions.io/lifecycle: mutate
+scope: { domain: courses, boundedContext: enrolment, aggregate: course }
+data:
+  type: object
+  properties:
+    id: { type: string }
+    minimum: { type: integer }
+  required: [id, minimum]
+publishes: [minimum-changed, course-closed]
+---
+# Free-standing events: the scope ends at the bounded context.
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: seat-booked
+scope: { domain: courses, boundedContext: enrolment }
+data:
+  type: object
+  properties:
+    booking: { type: string }
+    course: { type: string }
+    student: { type: string }
+    price: { type: number }
+    channel: { type: string }
+  required: [booking, course, student, price, channel]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: guest-booked
+scope: { domain: courses, boundedContext: enrolment }
+data:
+  type: object
+  properties:
+    booking: { type: string }
+    course: { type: string }
+    student: { type: string }
+    price: { type: number, default: 0 }
+  required: [booking, course, student, price]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: seat-released
+scope: { domain: courses, boundedContext: enrolment }
+data:
+  type: object
+  properties:
+    course: { type: string }
+    student: { type: string }
+  required: [course, student]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: book-seat
+scope: { domain: courses, boundedContext: enrolment, dynamicConsistencyBoundary: booking }
+data:
+  type: object
+  properties:
+    course: { type: string }
+    student: { type: string }
+    price: { type: number, minimum: 0 }
+  required: [course, student, price]
+publishes: [seat-booked]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: book-guest
+scope: { domain: courses, boundedContext: enrolment, dynamicConsistencyBoundary: booking }
+data:
+  type: object
+  properties:
+    course: { type: string }
+    student: { type: string }
+    price: { type: number, minimum: 0 }
+  required: [course, student]
+publishes: [guest-booked]
+---
+# Whoever leaves an overbooked course makes it better, so the rule does not stop this command while it is broken.
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: release-seat
+metadata:
+  annotations:
+    esdm-extensions.io/allowed-while-broken: no-more-students-than-seats
+scope: { domain: courses, boundedContext: enrolment, dynamicConsistencyBoundary: one-seat-per-student }
+data:
+  type: object
+  properties:
+    course: { type: string }
+    student: { type: string }
+  required: [course, student]
+publishes: [seat-released]
+---
+# One instance per booking: its id is minted, its channel is the same for all.
+apiVersion: schema.esdm.io/core/v1
+kind: dynamic-consistency-boundary
+name: booking
+metadata:
+  annotations:
+    esdm-extensions.io/lang: feel
+scope: { domain: courses, boundedContext: enrolment }
+identifiedBy:
+  - { name: booking, source: generated, generator: uuid }
+  - { name: course, source: command-payload, field: course }
+  - { name: channel, source: static, value: web }
+consults:
+  - boundedContext: enrolment
+    aggregate: course
+    event: course-opened
+    criteria: event.id = course
+  - boundedContext: enrolment
+    aggregate: course
+    event: course-closed
+    criteria: event.id = course
+invariants:
+  - name: the-course-exists
+    rule: count(events[type = "course-opened"]) = 1
+  - name: the-course-is-open
+    rule: count(events[type = "course-closed"]) = 0
+---
+apiVersion: schema.esdm.io/core/v1
+kind: dynamic-consistency-boundary
+name: seats-of-a-course
+metadata:
+  annotations:
+    esdm-extensions.io/lang: feel
+scope: { domain: courses, boundedContext: enrolment }
+identifiedBy:
+  - { name: course, source: command-payload, field: course }
+consults:
+  - boundedContext: enrolment
+    aggregate: course
+    event: course-opened
+    criteria: event.id = course
+  - boundedContext: enrolment
+    event: seat-booked
+    criteria: event.course = course
+  - boundedContext: enrolment
+    event: guest-booked
+    criteria: event.course = course
+  - boundedContext: enrolment
+    event: seat-released
+    criteria: event.course = course
+invariants:
+  - name: no-more-students-than-seats
+    rule: >-
+      every c in events[type = "course-opened"] satisfies
+      count(events[type in ["seat-booked", "guest-booked"]]) - count(events[type = "seat-released"]) <= c.data.seats
+---
+apiVersion: schema.esdm.io/core/v1
+kind: dynamic-consistency-boundary
+name: one-seat-per-student
+metadata:
+  annotations:
+    esdm-extensions.io/lang: feel
+scope: { domain: courses, boundedContext: enrolment }
+identifiedBy:
+  - { name: course, source: command-payload, field: course }
+  - { name: student, source: command-payload, field: student }
+consults:
+  - boundedContext: enrolment
+    event: seat-booked
+    criteria: event.course = course and event.student = student
+  - boundedContext: enrolment
+    event: guest-booked
+    criteria: event.course = course and event.student = student
+  - boundedContext: enrolment
+    event: seat-released
+    criteria: event.course = course and event.student = student
+invariants:
+  - name: one-seat-at-a-time
+    rule: count(events[type in ["seat-booked", "guest-booked"]]) - count(events[type = "seat-released"]) <= 1
+  - name: only-a-booked-seat-is-released
+    rule: count(events[type = "seat-released"]) <= count(events[type in ["seat-booked", "guest-booked"]])
+---
+apiVersion: schema.esdm.io/core/v1
+kind: aggregate
+name: invoice
+scope: { domain: courses, boundedContext: office }
+identifiedBy: { source: state, field: id }
+state:
+  type: object
+  properties:
+    id: { type: string }
+    course: { type: string }
+    student: { type: string }
+    price: { type: number }
+  required: [id, course, student, price]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: invoice-raised
+scope: { domain: courses, boundedContext: office, aggregate: invoice }
+data:
+  type: object
+  properties:
+    id: { type: string }
+    course: { type: string }
+    student: { type: string }
+    price: { type: number }
+  required: [id, course, student, price]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: raise-invoice
+scope: { domain: courses, boundedContext: office, aggregate: invoice }
+data:
+  type: object
+  properties:
+    course: { type: string }
+    student: { type: string }
+    price: { type: number }
+  required: [course, student, price]
+publishes: [invoice-raised]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: aggregate
+name: notice
+scope: { domain: courses, boundedContext: office }
+identifiedBy: { source: state, field: id }
+state:
+  type: object
+  properties:
+    id: { type: string }
+    course: { type: string }
+    student: { type: string }
+    text: { type: string }
+  required: [id, course, student, text]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: notice-written
+scope: { domain: courses, boundedContext: office, aggregate: notice }
+data:
+  type: object
+  properties:
+    id: { type: string }
+    course: { type: string }
+    student: { type: string }
+    text: { type: string }
+  required: [id, course, student, text]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: add-notice
+scope: { domain: courses, boundedContext: office, aggregate: notice }
+data:
+  type: object
+  properties:
+    course: { type: string }
+    student: { type: string }
+    text: { type: string, default: Your seat is paid for. }
+  required: [course, student, text]
+publishes: [notice-written]
+---
+# Two events, two commands: each event sends both, in this order. A free seat sends nothing.
+apiVersion: schema.esdm.io/core/v1
+kind: policy
+name: bill-and-tell
+metadata:
+  annotations:
+    esdm-extensions.io/lang: feel
+scope: { domain: courses }
+deliveryGuarantee: at-most-once
+handles:
+  - { boundedContext: enrolment, event: seat-booked }
+  - { boundedContext: enrolment, event: guest-booked }
+emits:
+  - { boundedContext: office, aggregate: invoice, command: raise-invoice }
+  - { boundedContext: office, aggregate: notice, command: add-notice }
+constraints:
+  - name: only-paid-seats
+    rule: price > 0
+---
+apiVersion: schema.esdm.io/core/v1
+kind: read-model
+name: courses
+scope: { domain: courses, boundedContext: enrolment }
+paradigm: tabular
+schema:
+  type: object
+  properties:
+    id: { type: string }
+    title: { type: string }
+    seats: { type: integer }
+    minimum: { type: integer }
+    status: { type: string }
+    details: { type: object, description: 'Open: whatever the school writes down, kept as it is.' }
+  required: [id, title, seats, minimum, status]
+projections:
+  - { boundedContext: enrolment, aggregate: course, event: course-opened, rule: Insert a row. }
+  - { boundedContext: enrolment, aggregate: course, event: minimum-changed, rule: Set minimum. }
+  - { boundedContext: enrolment, aggregate: course, event: details-changed, rule: Set details. }
+  - { boundedContext: enrolment, aggregate: course, event: course-closed, rule: Set status. }
+---
+apiVersion: schema.esdm.io/core/v1
+kind: query
+name: list-courses
+scope: { domain: courses, boundedContext: enrolment }
+readModel: courses
+parameters: { type: object, properties: {} }
+result: { type: array, items: { type: object } }
+---
+apiVersion: schema.esdm.io/core/v1
+kind: read-model
+name: bookings
+scope: { domain: courses, boundedContext: enrolment }
+paradigm: tabular
+schema:
+  type: object
+  properties:
+    booking: { type: string }
+    course: { type: string }
+    student: { type: string }
+    price: { type: number }
+    channel: { type: string }
+  required: [booking, course, student, price]
+projections:
+  - { boundedContext: enrolment, event: seat-booked, rule: Insert a row. }
+  - { boundedContext: enrolment, event: guest-booked, rule: Insert a row without a channel. }
+---
+apiVersion: schema.esdm.io/core/v1
+kind: query
+name: list-bookings
+scope: { domain: courses, boundedContext: enrolment }
+readModel: bookings
+parameters: { type: object, properties: {} }
+result: { type: array, items: { type: object } }
+---
+apiVersion: schema.esdm.io/core/v1
+kind: read-model
+name: invoices
+scope: { domain: courses, boundedContext: office }
+paradigm: tabular
+schema:
+  type: object
+  properties:
+    id: { type: string }
+    course: { type: string }
+    student: { type: string }
+    price: { type: number }
+  required: [id, course, student, price]
+projections:
+  - { boundedContext: office, aggregate: invoice, event: invoice-raised, rule: Insert a row. }
+---
+apiVersion: schema.esdm.io/core/v1
+kind: query
+name: list-invoices
+scope: { domain: courses, boundedContext: office }
+readModel: invoices
+parameters: { type: object, properties: {} }
+result: { type: array, items: { type: object } }
+---
+apiVersion: schema.esdm.io/core/v1
+kind: read-model
+name: notices
+scope: { domain: courses, boundedContext: office }
+paradigm: tabular
+schema:
+  type: object
+  properties:
+    id: { type: string }
+    course: { type: string }
+    student: { type: string }
+    text: { type: string }
+  required: [id, course, student, text]
+projections:
+  - { boundedContext: office, aggregate: notice, event: notice-written, rule: Insert a row. }
+---
+apiVersion: schema.esdm.io/core/v1
+kind: query
+name: list-notices
+scope: { domain: courses, boundedContext: office }
+readModel: notices
+parameters: { type: object, properties: {} }
+result: { type: array, items: { type: object } }

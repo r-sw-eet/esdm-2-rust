@@ -2,7 +2,7 @@
 //! compiles to. A constraint becomes a Mongo filter built from the request, a `sort` value a
 //! sort document (or, on a search index, sort keys for the in-memory order).
 
-use esdm_feel::{Node, Op};
+use esdm_feel::{Binding, Emitter, FeelType, Node, Op};
 use esdm_model::{Field, Query, ReadModel};
 use serde_json::{Map, Value, json};
 
@@ -103,10 +103,10 @@ pub fn sorted_text_fields<'a>(read_model: &'a ReadModel, queries: &[&Query]) -> 
 /// Compiles every constraint of a FEEL query (0008 section 2), checking E1, E2 and E5.
 pub fn constraints(query: &Query, read_model: &ReadModel) -> Result<Vec<Constraint>, String> {
     let mut out = Vec::new();
-    for constraint in &query.constraints {
+    for constraint in query.constraints.iter().filter(|c| c.feel) {
         let node = esdm_feel::parse(&constraint.rule).map_err(|e| format!("{} constraint {}: {e}", query.name, constraint.name))?;
         let mut compiled = Constraint { name: constraint.name.clone(), params: Vec::new(), fields: Vec::new(), filter: String::new() };
-        compiled.filter = selector(&node, query, read_model, &mut compiled)
+        compiled.filter = selector(&node, true, query, read_model, &mut compiled)
             .map_err(|e| format!("{} constraint {} (E1/E2): {e}", query.name, constraint.name))?;
         out.push(compiled);
     }
@@ -191,40 +191,67 @@ fn flipped(op: Op) -> Op {
     }
 }
 
-/// The filter document of a selector, as a `json!` expression.
-fn selector(node: &Node, query: &Query, rm: &ReadModel, c: &mut Constraint) -> Result<String, String> {
+fn negated(op: Op) -> Op {
+    match op {
+        Op::Eq => Op::Ne,
+        Op::Ne => Op::Eq,
+        Op::Lt => Op::Ge,
+        Op::Le => Op::Gt,
+        Op::Gt => Op::Le,
+        Op::Ge => Op::Lt,
+        other => other,
+    }
+}
+
+/// The field of a row in the store; the key column is the `_id`, which has the index.
+fn stored(field: &str, rm: &ReadModel) -> String {
+    rust_string(&if field == super::read::primary_key(rm) { "_id".to_owned() } else { key(field) })
+}
+
+/// The filter of the rows where a selector is true, or with `truth` false of those where it is false, as a `json!`
+/// expression. A row where it is null (an order or a list with null) is in neither.
+fn selector(node: &Node, truth: bool, query: &Query, rm: &ReadModel, c: &mut Constraint) -> Result<String, String> {
+    let filter = |field: &str, condition: String| format!("serde_json::json!({{ {}: {condition} }})", stored(field, rm));
     match node {
-        Node::And(l, r) => Ok(format!("serde_json::json!({{ \"$and\": [{}, {}] }})", selector(l, query, rm, c)?, selector(r, query, rm, c)?)),
-        Node::Or(l, r) => Ok(format!("serde_json::json!({{ \"$or\": [{}, {}] }})", selector(l, query, rm, c)?, selector(r, query, rm, c)?)),
-        Node::Not(e) => Ok(format!("serde_json::json!({{ \"$nor\": [{}] }})", selector(e, query, rm, c)?)),
-        Node::Bin { op, l, r } => {
-            let mongo = mongo_op(*op).ok_or("arithmetic is not part of a selector")?;
+        Node::And(l, r) | Node::Or(l, r) => {
+            let all = matches!(node, Node::And(..)) == truth;
+            let (l, r) = (selector(l, truth, query, rm, c)?, selector(r, truth, query, rm, c)?);
+            Ok(format!("serde_json::json!({{ {}: [{l}, {r}] }})", if all { "\"$and\"" } else { "\"$or\"" }))
+        }
+        Node::Not(e) => selector(e, !truth, query, rm, c),
+        Node::Bin { op, l, r, .. } => {
+            mongo_op(*op).ok_or("arithmetic is not part of a selector")?;
             let (field, value, op) = match (row_field(l, rm)?, row_field(r, rm)?) {
                 (Some(f), None) => (f, &**r, *op),
                 (None, Some(f)) => (f, &**l, flipped(*op)),
+                (None, None) => return given(node, (l, r), truth, query, c),
                 _ => return Err("a comparison needs exactly one row.<field>".to_owned()),
             };
-            let mongo = mongo_op(op).unwrap_or(mongo);
+            let op = if truth { op } else { negated(op) };
             note_field(c, &field);
+            // FEEL orders numbers and texts alone, MongoDB orders null and booleans too.
+            if !matches!(op, Op::Eq | Op::Ne) && matches!(literal(value), Some(Value::Null | Value::Bool(_))) {
+                return Ok("listing::given(false)".to_owned());
+            }
             let value = operand(value, query, c)?;
-            Ok(format!("serde_json::json!({{ {}: {{ {}: {value} }} }})", rust_string(&key(&field)), rust_string(mongo)))
+            Ok(filter(&field, format!("{{ {}: {value} }}", rust_string(mongo_op(op).unwrap_or_default()))))
         }
-        Node::Call { func, args } if func == "list contains" && args.len() == 2 => {
+        Node::Call { func, args, .. } if func == "list contains" && args.len() == 2 => {
             if let Some(field) = row_field(&args[1], rm)? {
                 let value = operand(&args[0], query, c)?;
                 note_field(c, &field);
-                return Ok(format!("serde_json::json!({{ {}: {{ \"$in\": {value} }} }})", rust_string(&key(&field))));
+                return Ok(filter(&field, format!("{{ {}: {value} }}", if truth { "\"$in\"" } else { "\"$nin\"" })));
             }
             if let Some(field) = row_field(&args[0], rm)? {
                 let value = operand(&args[1], query, c)?;
                 note_field(c, &field);
-                return Ok(format!("serde_json::json!({{ {}: {value} }})", rust_string(&key(&field))));
+                return Ok(filter(&field, if truth { value } else { format!("{{ \"$type\": \"array\", \"$ne\": {value} }}") }));
             }
             Err("list contains needs row.<field> as one argument".to_owned())
         }
         Node::Quant { every: false, variable, collection, predicate } => {
             let field = row_field(collection, rm)?.ok_or("some ... in needs row.<list field>")?;
-            let Node::Call { func, args } = &**predicate else {
+            let Node::Call { func, args, .. } = &**predicate else {
                 return Err("some ... satisfies needs list contains(<list parameter>, x)".to_owned());
             };
             if func != "list contains" || args.len() != 2 || args[1] != Node::Id(variable.clone()) {
@@ -232,86 +259,23 @@ fn selector(node: &Node, query: &Query, rm: &ReadModel, c: &mut Constraint) -> R
             }
             let value = operand(&args[0], query, c)?;
             note_field(c, &field);
-            Ok(format!("serde_json::json!({{ {}: {{ \"$in\": {value} }} }})", rust_string(&key(&field))))
+            Ok(filter(&field, if truth { format!("{{ \"$in\": {value} }}") } else { format!("{{ \"$type\": \"array\", \"$nin\": {value} }}") }))
         }
         other => Err(format!("{other:?} is not a selector")),
     }
 }
 
-/// E3, E4 and E6 of 0008, and E2 to E9 of 0009, for one FEEL query.
-pub fn validate(query: &Query, read_model: &ReadModel) -> Result<(), String> {
-    let fail = |code: &str, why: String| Err(format!("query {} ({code}): {why}", query.name));
-    let search = is_search(read_model);
-    for name in ["page", "pageSize"] {
-        if let Some(field) = query.parameters.field(name) {
-            if !query.is_list {
-                return fail("0008 E6", format!("a one-row query declares {name}"));
-            }
-            if field.json_type != "integer" {
-                return fail("0008 E6", format!("{name} must be an integer"));
-            }
-        }
+/// A comparison of a parameter with a literal: it leaves every row or none.
+fn given(node: &Node, (l, r): (&Node, &Node), truth: bool, query: &Query, c: &mut Constraint) -> Result<String, String> {
+    if literal(l).is_some() == literal(r).is_some() {
+        return Err("a comparison needs one row.<field>, or a parameter and a literal".to_owned());
     }
-    if let Some(size) = query.parameters.field("pageSize") {
-        let Some(max) = size.schema.get("maximum").and_then(Value::as_f64) else {
-            return fail("0008 E4", "pageSize needs a maximum".to_owned());
-        };
-        if size.schema.get("default").and_then(Value::as_f64).is_some_and(|d| d > max) {
-            return fail("0008 E4", "the pageSize default is above its maximum".to_owned());
-        }
+    for side in [l, r] {
+        operand(side, query, c)?;
     }
-    if let Some(sort) = query.parameters.field("sort") {
-        if !query.is_list {
-            return fail("0008 E6", "a one-row query declares sort".to_owned());
-        }
-        if sort.json_type != "string" || !sort.schema.contains_key("enum") {
-            return fail("0008 E6", "sort must be a string with an enum".to_owned());
-        }
-    }
-    for value in sort_values(query) {
-        for (name, descending) in &value.fields {
-            match name.as_str() {
-                "relevance" | "distance" if search => {
-                    if *descending {
-                        return fail("0009 E5/E6", format!("-{name} is not allowed"));
-                    }
-                    if name == "relevance" && !query.parameters.has("q") {
-                        return fail("0009 E5", "relevance needs q".to_owned());
-                    }
-                    if name == "distance"
-                        && (!query.parameters.has("near") || read_model.annotation("esdm-extensions.io/geo-point").is_none())
-                    {
-                        return fail("0009 E6", "distance needs near and a geo-point".to_owned());
-                    }
-                }
-                _ => {
-                    let required = read_model.columns.field(name).is_some_and(|f| f.required);
-                    if !required {
-                        return fail("0008 E3", format!("sort field {name} is not a required field of {}", read_model.name));
-                    }
-                }
-            }
-        }
-    }
-    let has_search_params = query.parameters.has("q") || query.parameters.has("near") || query.annotation("esdm-extensions.io/facets").is_some();
-    if !query.is_list && has_search_params {
-        return fail("0009 E8", "a one-row query takes no q, near or facets".to_owned());
-    }
-    if let Some(q) = query.parameters.field("q") {
-        if !search {
-            return fail("0009 E3", format!("q needs search fields on {}", read_model.name));
-        }
-        if q.json_type != "string" || !q.schema.contains_key("maxLength") {
-            return fail("0009 E3", "q must be a string with a maxLength".to_owned());
-        }
-    }
-    for facet in facets(query) {
-        let ok = read_model.columns.field(&facet).is_some_and(is_strings);
-        if !ok {
-            return fail("0009 E4", format!("facet {facet} is not a string or string list of {}", read_model.name));
-        }
-    }
-    Ok(())
+    let read = |name: &str| Some(Binding::new(format!("p[{}]", rust_string(&key(name))), FeelType::Any, true));
+    let value = Emitter::default().value(node, &read).map_err(|e| e.to_string())?;
+    Ok(format!("listing::given({value} == Value::Bool({truth}))"))
 }
 
 fn is_strings(field: &Field) -> bool {
@@ -439,6 +403,23 @@ fn f64_literal(v: f64) -> String {
     super::types::float_literal(v)
 }
 
+// Raised when the sort copy, the word rule or the stemmer gives other values for the same text.
+const DERIVED_VERSION: u32 = 1;
+
+/// What the derived fields of a row follow; rows with another definition are upgraded at boot.
+pub fn definition(sorted: &[String], search: Option<&SearchSpec>) -> String {
+    let mut parts = vec![format!("v{DERIVED_VERSION}")];
+    if !sorted.is_empty() {
+        parts.push(format!("sort {}", sorted.join(",")));
+    }
+    if let Some(search) = search {
+        parts.push(format!("words {}", search.fields.iter().map(|(f, _)| key(f)).collect::<Vec<_>>().join(",")));
+        parts.extend(search.second_spelling.then(|| "second".to_owned()));
+        parts.extend(search.stemming.then(|| "stem".to_owned()));
+    }
+    parts.join(" ")
+}
+
 /// The `search::Spec` static of a read model.
 pub fn spec_static(name: &str, spec: &SearchSpec) -> String {
     let fields: Vec<String> = spec.fields.iter().map(|(f, w)| format!("({}, {})", rust_string(&key(f)), f64_literal(*w))).collect();
@@ -500,8 +481,10 @@ mod tests {
             parameters: Schema::from_raw(params.as_object().unwrap()),
             annotations: json!({ "esdm-extensions.io/lang": "feel" }).as_object().unwrap().clone(),
             paradigm: None,
-            constraints: constraints.iter().map(|(n, r)| NamedRule { name: (*n).into(), rule: (*r).into() }).collect(),
+            constraints: constraints.iter().map(|(n, r)| NamedRule { name: (*n).into(), rule: (*r).into(), feel: true }).collect(),
             is_list,
+            result: serde_json::Map::new(),
+            feel: true,
         }
     }
 
@@ -530,7 +513,7 @@ mod tests {
         // since < listedOn means listedOn > since; keeping $lt would return the older rows.
         assert_eq!(c.filter, r#"serde_json::json!({ "listedOn": { "$gt": p["since"].clone() } })"#);
         let c = compiled("row.listedOn >= since and not(row.district = \"ML\")", p).unwrap();
-        assert!(c.filter.contains("\"$and\"") && c.filter.contains("\"$nor\"") && c.filter.contains("\"$gte\""), "{}", c.filter);
+        assert!(["\"$and\"", "\"$ne\"", "\"$gte\""].iter().all(|part| c.filter.contains(part)), "{}", c.filter);
     }
 
     #[test]
@@ -560,19 +543,6 @@ mod tests {
         assert_eq!(params_schema(&declared)["properties"]["pageSize"]["maximum"], json!(5000));
         // A one-row query takes no reserved parameter.
         assert!(params_schema(&query(json!({ "properties": {} }), &[], false))["properties"].get("page").is_none());
-    }
-
-    #[test]
-    fn sort_rules_e3_e4_e6() {
-        let sorted = |e: &str| query(json!({ "properties": { "sort": {"type": "string", "enum": [e]} } }), &[], true);
-        assert!(validate(&sorted("name"), &companies()).is_ok());
-        assert!(validate(&sorted("-listedOn,name"), &companies()).is_ok());
-        // `note` is in the schema but not required: an absent value has no place in the order.
-        assert!(validate(&sorted("note"), &companies()).unwrap_err().contains("E3"));
-        let no_max = query(json!({ "properties": { "pageSize": {"type": "integer"} } }), &[], true);
-        assert!(validate(&no_max, &companies()).unwrap_err().contains("E4"));
-        let one_row = query(json!({ "properties": { "sort": {"type": "string", "enum": ["name"]} } }), &[], false);
-        assert!(validate(&one_row, &companies()).unwrap_err().contains("E6"));
     }
 
     #[test]

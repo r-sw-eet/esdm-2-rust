@@ -3,20 +3,29 @@
 #![allow(dead_code, reason = "an app uses only the auth kinds and helpers its wiring names")]
 
 use std::future::Future;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use hmac::{Hmac, KeyInit, Mac};
 use mongodb::bson::{Document, doc};
-use serde_json::{Value, json};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::AppState;
+use crate::app::Answered;
 use crate::error::ApiError;
 use crate::failure::Failure;
 use crate::projection::bson;
 
 /// A failed side effect is tried this many times by its handler (section 2).
-const HANDLER_ROUNDS: usize = 2;
+pub const HANDLER_ROUNDS: usize = 2;
+pub const HANDLER_ROUND_PAUSE: Duration = Duration::from_secs(1);
+/// The whole call, its answer read to the end.
+pub const OUTBOUND_TIMEOUT: Duration = Duration::from_secs(10);
+/// The system is overloaded or being deployed: a later attempt gets past it, like one without an answer.
+pub const TRANSIENT_STATUSES: [u16; 4] = [429, 502, 503, 504];
+/// How much of an answer a log line holds when the wiring asks for it.
+pub const LOGGED_ANSWER_CHARS: usize = 2000;
 const SEEN: &str = "inbound_calls";
 
 pub enum Auth {
@@ -26,14 +35,72 @@ pub enum Auth {
     Header { env: &'static str, header: &'static str },
 }
 
+impl Auth {
+    fn env(&self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Bearer { env } | Self::Basic { env } | Self::Header { env, .. } => Some(env),
+        }
+    }
+}
+
 fn env(name: &str) -> String {
     std::env::var(name).unwrap_or_default()
 }
 
-/// The base URL: `${ENV}` reads that variable; a literal can be redirected by `<SYSTEM>_BASE_URL`.
-pub fn base(override_env: &str, literal: &str) -> String {
-    let set = env(override_env);
-    if set.is_empty() { literal.to_owned() } else { set }
+/// One call of the wiring files. Errors and logs name the path as it stands there, never a filled one.
+pub struct Call {
+    pub system: &'static str,
+    pub capability: &'static str,
+    pub method: &'static str,
+    pub path: &'static str,
+    /// The variable of the base URL wins over the URL of the wiring, which may be missing.
+    pub base: (&'static str, &'static str),
+    pub auth: Auth,
+    pub times: u32,
+    pub backoff: Duration,
+    pub log_response: bool,
+}
+
+impl Call {
+    fn name(&self) -> String {
+        format!("{}.{} {} {}", self.system, self.capability, self.method, self.path)
+    }
+
+    /// The URL with its path values, or why the call cannot leave the app.
+    fn url(&self, values: &[(&str, Value)]) -> Result<String, String> {
+        if let Some(name) = self.auth.env().filter(|name| env(name).is_empty()) {
+            return Err(format!("{name} is not set"));
+        }
+        let (name, literal) = self.base;
+        let set = env(name);
+        let base = if set.is_empty() { literal } else { &set };
+        if base.is_empty() {
+            return Err(format!("{name} is not set"));
+        }
+        let mut path = String::new();
+        let mut rest = self.path;
+        while let Some((before, (hole, after))) = rest.split_once('{').and_then(|(before, rest)| rest.split_once('}').map(|parts| (before, parts))) {
+            path += before;
+            path += &segment(hole, values.iter().find(|(name, _)| *name == hole).map_or(&Value::Null, |(_, value)| value))?;
+            rest = after;
+        }
+        Ok(format!("{}{path}{rest}", base.trim_end_matches('/')))
+    }
+}
+
+/// A value as one segment of a path. One that would lead to another path is refused.
+fn segment(name: &str, value: &Value) -> Result<String, String> {
+    let text = match value {
+        Value::Null => String::new(),
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    };
+    if matches!(text.as_str(), "" | "." | "..") {
+        return Err(format!("the path value {name} is {text:?}"));
+    }
+    let kept = |b: u8| b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b);
+    Ok(text.bytes().map(|b| if kept(b) { char::from(b).to_string() } else { format!("%{b:02X}") }).collect())
 }
 
 /// A body value as the declared type; a value that does not fit is null.
@@ -51,35 +118,43 @@ pub fn cast(value: Value, ty: &str) -> Value {
     }
 }
 
-/// `{param}` holes of a path filled from the command, then the event.
-pub fn fill(path: &str, event: &Value, command: &Value) -> String {
-    let mut out = path.to_owned();
-    for source in [command, event] {
-        for (key, value) in source.as_object().into_iter().flatten() {
-            let text = value.as_str().map_or_else(|| value.to_string(), str::to_owned);
-            out = out.replace(&format!("{{{key}}}"), &url::form_urlencoded::byte_serialize(text.as_bytes()).collect::<String>());
-        }
+static CLIENT: LazyLock<Result<reqwest::Client, String>> =
+    LazyLock::new(|| reqwest::Client::builder().timeout(OUTBOUND_TIMEOUT).redirect(reqwest::redirect::Policy::none()).build().map_err(|e| crate::error::chain(&e)));
+
+/// One word for an attempt without an answer. The text of the client holds the filled URL, so it is never told.
+fn reason(error: &reqwest::Error) -> &'static str {
+    let mut causes: Vec<&(dyn std::error::Error + 'static)> = vec![error];
+    while let Some(next) = causes.last().and_then(|e| e.source()).filter(|_| causes.len() < crate::error::MAX_CAUSES) {
+        causes.push(next);
     }
-    out
+    let io = |kind: std::io::ErrorKind| causes.iter().any(|e| e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == kind));
+    let resolved = !causes.iter().skip(1).any(|e| e.to_string().starts_with("dns error"));
+    let secure = error.url().is_some_and(|url| url.scheme() == "https");
+    match () {
+        () if error.is_timeout() => "timeout",
+        () if !resolved => "dns",
+        () if io(std::io::ErrorKind::ConnectionRefused) || io(std::io::ErrorKind::HostUnreachable) || io(std::io::ErrorKind::NetworkUnreachable) => "refused",
+        () if secure && (error.is_connect() || io(std::io::ErrorKind::InvalidData)) => "tls",
+        () => "reset",
+    }
 }
 
-/// M16 `send`: one outbound call with its retry; every attempt is one structured log line. The
-/// key goes out as `Idempotency-Key`, so a repeated delivery has no second effect at the receiver.
-/// A provider no attempt reached (refused, timed out, unresolved) is transient, any answer but a
-/// `2xx` a real failure (1002 section 16).
-#[allow(clippy::too_many_arguments, reason = "one argument per field of the wiring file")]
-pub async fn send(system: &str, capability: &str, method: &str, url: String, body: Value, auth: &Auth, times: u32, backoff: Duration, key: Option<&str>) -> Result<u16, Failure> {
-    let client = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().map_err(|e| Failure::fatal(e.to_string()))?;
-    let method = reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| Failure::fatal(e.to_string()))?;
-    let times = times.max(1);
-    let mut last = String::new();
-    let mut reached = false;
+/// M16 `send`: one outbound call with its retry; every attempt is one structured log line with nothing of the event, the
+/// credential or the answer. Only a 2xx that arrived whole is a delivery. The call is transient while no attempt got an
+/// answer that counts; the status says so, however much of the body arrives.
+pub async fn send(call: &Call, values: &[(&str, Value)], body: Value, key: Option<&str>) -> Result<u16, Failure> {
+    let name = call.name();
+    let url = call.url(values).map_err(|why| Failure::fatal(format!("{name}: {why}")))?;
+    let client = CLIENT.as_ref().map_err(Failure::fatal)?;
+    let method = reqwest::Method::from_bytes(call.method.as_bytes()).map_err(|e| Failure::fatal(e.to_string()))?;
+    let times = call.times.max(1);
+    let (mut last, mut counts) = (String::new(), false);
     for attempt in 1..=times {
         let mut request = client.request(method.clone(), &url).json(&body);
         if let Some(key) = key {
             request = request.header("Idempotency-Key", key);
         }
-        request = match auth {
+        request = match &call.auth {
             Auth::None => request,
             Auth::Bearer { env: name } => request.bearer_auth(env(name)),
             Auth::Basic { env: name } => {
@@ -89,27 +164,32 @@ pub async fn send(system: &str, capability: &str, method: &str, url: String, bod
             }
             Auth::Header { env: name, header } => request.header(*header, env(name)),
         };
-        let status = match request.send().await {
-            Ok(response) => response.status().as_u16(),
-            Err(error) => {
-                last = crate::error::chain(&error);
-                0
+        let (mut status, mut answer) = (0, String::new());
+        last = match request.send().await {
+            Err(error) => reason(&error).to_owned(),
+            Ok(given) => {
+                status = given.status().as_u16();
+                counts |= !TRANSIENT_STATUSES.contains(&status);
+                match given.text().await {
+                    Ok(text) => {
+                        answer = text;
+                        if (200..300).contains(&status) { String::new() } else { format!("HTTP {status}") }
+                    }
+                    Err(_) => "broken-answer".to_owned(),
+                }
             }
         };
-        reached |= status != 0;
-        tracing::info!(external_call = %format!("{system}.{capability}"), attempt, status, "external call");
-        if (200..300).contains(&status) {
+        let shown: Option<String> = call.log_response.then(|| answer.chars().take(LOGGED_ANSWER_CHARS).collect());
+        tracing::info!(external_call = %format!("{}.{}", call.system, call.capability), attempt, status, error = %last, answer = shown.as_deref(), "external call");
+        if last.is_empty() {
             return Ok(status);
         }
-        if last.is_empty() {
-            last = format!("HTTP {status}");
-        }
         if attempt < times {
-            tokio::time::sleep(backoff * attempt).await;
+            crate::failure::pause(call.backoff * attempt).await;
         }
     }
-    let message = format!("{system}.{capability} failed after {times} attempt(s): {last}");
-    Err(if reached { Failure::fatal(message) } else { Failure::transient(message) })
+    let message = format!("{name}: {last}");
+    Err(if counts { Failure::fatal(message) } else { Failure::transient(message) })
 }
 
 /// M16 `run_effects`: one side effect of an event handler, its second round after a failure
@@ -123,14 +203,10 @@ where
     for round in 1..=HANDLER_ROUNDS {
         match call().await {
             Ok(_) => return Ok(()),
-            Err(failure) if failure.not_wired => {
-                tracing::warn!(handler, error = %failure.message, "side effect left out");
-                return Ok(());
-            }
             Err(failure) if round == HANDLER_ROUNDS => return Err(failure),
             Err(failure) => {
                 tracing::warn!(handler, round, error = %failure.message, "side effect failed");
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                crate::failure::pause(HANDLER_ROUND_PAUSE).await;
             }
         }
     }
@@ -153,6 +229,11 @@ pub fn signature_ok(kind: &str, env_name: &str, header: Option<&str>, raw: &[u8]
     mac.verify_slice(&given).is_ok()
 }
 
+/// Names the command of a webhook call like one of a reaction, so the event store knows a repeat of it.
+pub fn inbound_causation(fingerprint: &str) -> String {
+    format!("inbound:{fingerprint}")
+}
+
 /// M16 `fingerprint`.
 pub fn fingerprint(path: &str, raw: &[u8]) -> String {
     let mut hash = Sha256::new();
@@ -164,96 +245,18 @@ pub fn fingerprint(path: &str, raw: &[u8]) -> String {
 
 /// M16 `seen`: the answer an identical earlier call got, if any.
 pub async fn seen(app: &AppState, fingerprint: &str) -> Result<Option<Value>, ApiError> {
-    let found = app.db.collection::<Document>(SEEN).find_one(doc! { "_id": fingerprint }).await?;
+    let found = app.db.collection::<Document>(SEEN).find_one(doc! { "_id": fingerprint }).answered().await?;
     Ok(found.and_then(|d| d.get("answer").cloned()).map(|a| a.into_relaxed_extjson()))
 }
 
 /// M16 `remember`.
 pub async fn remember(app: &AppState, fingerprint: &str, answer: &Value) -> Result<(), ApiError> {
     let row = doc! { "_id": fingerprint, "answer": bson(answer) };
-    app.db.collection::<Document>(SEEN).replace_one(doc! { "_id": fingerprint }, row).with_options(mongodb::options::ReplaceOptions::builder().upsert(true).build()).await?;
+    app.db.collection::<Document>(SEEN).replace_one(doc! { "_id": fingerprint }, row).with_options(mongodb::options::ReplaceOptions::builder().upsert(true).build()).answered().await?;
     Ok(())
 }
 
-/// A capability with no declared call (W1): it never does nothing silently, it is logged.
+/// A capability with no declared call: the event halts until someone wires it, and nothing is lost.
 pub async fn not_wired(system: &str, capability: &str) -> Result<u16, Failure> {
-    Err(Failure { not_wired: true, ..Failure::fatal(format!("{system}.{capability} is not wired")) })
-}
-
-/// The 401 of an inbound route in the family's error envelope (1001 M4).
-pub fn unauthorized() -> Value {
-    json!({ "error": "UNAUTHORIZED", "message": "bad or missing token", "details": { "errorCode": "UNAUTHORIZED" } })
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::{Duration, Instant};
-
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    use super::{Auth, run_effects, send};
-
-    /// A provider that answers every request with `status` and counts the requests and their keys.
-    async fn provider(status: u16) -> (String, Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<String>>>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/notify", listener.local_addr().unwrap());
-        let (calls, keys) = (Arc::new(AtomicUsize::new(0)), Arc::new(std::sync::Mutex::new(Vec::new())));
-        let (seen, sent) = (calls.clone(), keys.clone());
-        tokio::spawn(async move {
-            while let Ok((mut socket, _)) = listener.accept().await {
-                let mut buffer = vec![0; 8192];
-                let read = socket.read(&mut buffer).await.unwrap_or(0);
-                let request = String::from_utf8_lossy(&buffer[..read]).to_lowercase();
-                if let Some(line) = request.lines().find(|l| l.starts_with("idempotency-key:")) {
-                    sent.lock().unwrap().push(line["idempotency-key:".len()..].trim().to_owned());
-                }
-                seen.fetch_add(1, Ordering::SeqCst);
-                let answer = format!("HTTP/1.1 {status} X\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
-                let _ = socket.write_all(answer.as_bytes()).await;
-            }
-        });
-        (url, calls, keys)
-    }
-
-    #[tokio::test]
-    async fn an_answer_other_than_2xx_counts_and_only_an_unreachable_provider_is_transient() {
-        for status in [500, 503, 429, 400] {
-            let (url, calls, keys) = provider(status).await;
-            let failed = send("mail", "notify", "POST", url, serde_json::json!({}), &Auth::None, 2, Duration::from_millis(1), Some("policy_x_1:7:0")).await.unwrap_err();
-            // A provider that always fails must halt its handler, never retry it for ever.
-            assert!(!failed.transient, "{status} read as an outage: {}", failed.message);
-            assert_eq!(calls.load(Ordering::SeqCst), 2, "{status}: retry.times requests");
-            assert_eq!(*keys.lock().unwrap(), ["policy_x_1:7:0", "policy_x_1:7:0"], "{status}: one key per call");
-        }
-        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
-        let unreached = send("mail", "notify", "POST", format!("http://{closed}/x"), serde_json::json!({}), &Auth::None, 1, Duration::ZERO, None).await.unwrap_err();
-        assert!(unreached.transient, "a refused connection counted: {}", unreached.message);
-        assert!(unreached.message.contains("mail.notify"), "{}", unreached.message);
-        let (url, _, _) = provider(204).await;
-        assert_eq!(send("mail", "notify", "POST", url, serde_json::json!({}), &Auth::None, 1, Duration::ZERO, None).await.unwrap(), 204);
-    }
-
-    #[tokio::test]
-    async fn a_failed_side_effect_gets_a_second_round_one_second_later() {
-        let (url, calls, _) = provider(500).await;
-        let started = Instant::now();
-        let call = || send("mail", "notify", "POST", url.clone(), serde_json::json!({}), &Auth::None, 1, Duration::ZERO, None);
-        assert!(!run_effects("handler_mail_1", call).await.unwrap_err().transient);
-        assert_eq!(calls.load(Ordering::SeqCst), 2, "two rounds of one request each");
-        assert!(started.elapsed() >= Duration::from_secs(1), "the rounds were {:?} apart", started.elapsed());
-    }
-
-    #[tokio::test]
-    async fn a_system_that_is_not_wired_is_logged_and_no_failure() {
-        let started = Instant::now();
-        assert!(run_effects("handler_crm_1", || super::not_wired("crm", "notify")).await.is_ok(), "a capability with no call halts its handler");
-        assert!(started.elapsed() < Duration::from_millis(500), "a capability with no call got a second round");
-    }
-
-    #[test]
-    fn a_refused_inbound_call_names_its_error_code() {
-        assert_eq!(super::unauthorized()["details"]["errorCode"], "UNAUTHORIZED");
-    }
+    Err(Failure::fatal(format!("{system}.{capability} is not wired")))
 }

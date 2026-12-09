@@ -1,0 +1,187 @@
+apiVersion: schema.esdm.io/core/v1
+kind: aggregate
+name: title
+description: A title in the catalog. Its first copy is acquired together with it.
+scope:
+  domain: library
+  boundedContext: cataloging
+identifiedBy:
+  source: state
+  field: id
+state:
+  type: object
+  properties:
+    id: { type: string }
+    title: { type: string, default: '' }
+    authors: { type: string, default: '' }
+    isbn: { type: string, default: '' }
+    genre: { type: string, default: '' }
+    year: { type: integer, default: 0 }
+    subjects:
+      type: array
+      items: { type: string }
+  required: [id, title, authors, isbn, genre, year]
+---
+# The first copy travels with the title, so the policy stock-first-copy can shelve it at the
+# branch that acquired the title.
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: title-cataloged
+scope:
+  domain: library
+  boundedContext: cataloging
+  aggregate: title
+data:
+  type: object
+  properties:
+    id: { type: string }
+    title: { type: string }
+    authors: { type: string }
+    isbn: { type: string }
+    genre: { type: string }
+    year: { type: integer }
+    subjects:
+      type: array
+      items: { type: string }
+    branch: { type: string }
+    lat: { type: number }
+    lng: { type: number }
+    inventoryNumber: { type: string }
+    shelfMark: { type: string }
+  required: [id, title, authors, isbn, genre, year, subjects, branch, lat, lng, inventoryNumber, shelfMark]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: catalog-title
+description: Catalogs a newly acquired title and its first copy at the acquiring branch.
+scope:
+  domain: library
+  boundedContext: cataloging
+  aggregate: title
+metadata:
+  annotations:
+    esdm-extensions.io/lifecycle: create
+data:
+  type: object
+  properties:
+    title: { type: string }
+    authors: { type: string }
+    isbn: { type: string }
+    genre: { type: string }
+    year: { type: integer }
+    subjects:
+      type: array
+      items: { type: string }
+    branch: { type: string }
+    lat: { type: number }
+    lng: { type: number }
+    inventoryNumber: { type: string }
+    shelfMark: { type: string }
+  required: [title, authors, isbn, genre, year, subjects, branch, lat, lng, inventoryNumber, shelfMark]
+publishes:
+  - title-cataloged
+---
+apiVersion: schema.esdm.io/core/v1
+kind: read-model
+name: titles
+scope:
+  domain: library
+  boundedContext: cataloging
+paradigm: tabular
+schema:
+  type: object
+  properties:
+    id: { type: string }
+    title: { type: string }
+    authors: { type: string }
+    isbn: { type: string }
+    genre: { type: string }
+    year: { type: integer }
+    subjects:
+      type: array
+      items: { type: string }
+  required: [id, title, authors, isbn, genre, year, subjects]
+projections:
+  - boundedContext: cataloging
+    aggregate: title
+    event: title-cataloged
+    rule: Insert a row with the title's fields.
+---
+# Proposal 0008: the catalog list, filtered by genre and author, sorted by title or newest first,
+# 20 per page.
+apiVersion: schema.esdm.io/core/v1
+kind: query
+name: list-titles
+metadata:
+  annotations:
+    esdm-extensions.io/lang: feel
+scope:
+  domain: library
+  boundedContext: cataloging
+readModel: titles
+parameters:
+  type: object
+  properties:
+    genres:
+      type: array
+      items: { type: string }
+    author: { type: string }
+    sort:
+      type: string
+      enum: [title, "-year,title"]
+      default: title
+    page: { type: integer, minimum: 1, default: 1 }
+    pageSize: { type: integer, minimum: 1, maximum: 50, default: 20 }
+constraints:
+  - name: in-genres
+    rule: list contains(genres, row.genre)
+  - name: by-author
+    rule: row.authors = author
+result:
+  type: array
+  items:
+    type: object
+---
+# Proposal 0008: a lookup by a field that is not the key.
+apiVersion: schema.esdm.io/core/v1
+kind: query
+name: get-title-by-isbn
+metadata:
+  annotations:
+    esdm-extensions.io/lang: feel
+scope:
+  domain: library
+  boundedContext: cataloging
+readModel: titles
+parameters:
+  type: object
+  properties:
+    isbn: { type: string }
+  required: [isbn]
+constraints:
+  - name: by-isbn
+    rule: row.isbn = isbn
+result:
+  type: object
+---
+# Proposal 0005: the first copy is shelved from the title's event. The mapping renames the
+# title's id to the copy's titleId and leaves the copy's own id out, so a new copy id is minted.
+apiVersion: schema.esdm.io/core/v1
+kind: policy
+name: stock-first-copy
+metadata:
+  annotations:
+    esdm-extensions.io/mapping: >-
+      { titleId: id, title: title, authors: authors, subjects: subjects, genre: genre,
+      branch: branch, lat: lat, lng: lng, inventoryNumber: inventoryNumber, shelfMark: shelfMark }
+scope:
+  domain: library
+deliveryGuarantee: at-most-once
+handles:
+  - boundedContext: cataloging
+    aggregate: title
+    event: title-cataloged
+emits:
+  - boundedContext: circulation
+    aggregate: copy
+    command: add-copy

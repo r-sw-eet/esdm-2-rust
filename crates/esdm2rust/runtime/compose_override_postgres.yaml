@@ -1,0 +1,25 @@
+# Local work only: `docker compose up` reads this file by itself, `docker compose -f compose.yaml up` does not.
+# It has a known password for the event store, opens both stores to this machine and switches the domain
+# console on (/_dev/* and CORS); never deploy it. `!reset` needs Docker Compose 2.24 or later.
+services:
+  eventstore:
+    secrets: !reset []
+    environment:
+      POSTGRES_PASSWORD: app
+    ports:
+      - "127.0.0.1:5432:5432"
+
+  readstore:
+    ports:
+      - "127.0.0.1:27018:27017"
+
+  api:
+    environment:
+      DATABASE_URL: "postgres://app:app@eventstore:5432/app"
+      DEV_CONSOLE: "true"
+    ports: !override
+      - "127.0.0.1:8080:8080"
+
+  worker:
+    environment:
+      DATABASE_URL: "postgres://app:app@eventstore:5432/app"

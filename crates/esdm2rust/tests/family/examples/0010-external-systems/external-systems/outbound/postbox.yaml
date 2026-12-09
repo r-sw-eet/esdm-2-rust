@@ -1,0 +1,17 @@
+system: postbox
+base-url: https://api.postbox.com/v3
+auth:
+  kind: header
+  env: POSTBOX_API_KEY
+  header: api-key
+calls:
+  send-transactional-template:
+    method: POST
+    path: /smtp/email
+    body:
+      to:
+        type: string
+        from: event.email
+      templateId:
+        type: integer
+        value: 12

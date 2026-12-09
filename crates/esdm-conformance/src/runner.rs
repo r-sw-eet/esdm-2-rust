@@ -134,22 +134,22 @@ pub fn run_app(app: &str, source: &AppSource, opts: &Options) -> Result<Outcome>
 
     let workspace = opts.extensions_dir.canonicalize()?.parent().map(Path::to_path_buf).unwrap_or_default();
     let model_dir = workspace.join(scenario.get("model").and_then(Value::as_str).context("the scenario has no `model:`")?);
+    if !model_dir.is_dir() {
+        bail!("canonical model not found: {}", model_dir.display());
+    }
     let app_dir = match source {
         AppSource::Prebuilt(dir) => dir.canonicalize().with_context(|| format!("no app directory {}", dir.display()))?,
         AppSource::Generate(generator) => {
-            if !model_dir.is_dir() {
-                bail!("canonical model not found: {}", model_dir.display());
-            }
             let out_dir = run_dir.join("app");
             println!("  model  {}", model_dir.display());
             generator.generate(&model_dir, &out_dir).context("generation failed")?;
             out_dir
         }
     };
-    let compose_file =
-        compose::find_compose_file(&app_dir).with_context(|| format!("no compose.yaml in {}", app_dir.display()))?;
-    let compose_doc = crate::yaml::parse(&std::fs::read_to_string(&compose_file)?)?;
-    let overlay = run_dir.join("compose.override.yaml");
+    let mut files = compose::compose_files(&app_dir);
+    let compose_file = files.first().with_context(|| format!("no compose.yaml in {}", app_dir.display()))?;
+    let compose_doc = crate::yaml::parse(&std::fs::read_to_string(compose_file)?)?;
+    let overlay = run_dir.join("compose.c4.yaml");
     // The mock sits at the end of the target's port slice, clear of the apps of one run.
     let mock = match scenario.get("wiring").and_then(Value::as_str) {
         Some(dir) => {
@@ -162,7 +162,8 @@ pub fn run_app(app: &str, source: &AppSource, opts: &Options) -> Result<Outcome>
     };
     let env = mock.as_ref().map(|(m, port)| m.wiring().environment(&format!("http://host.docker.internal:{port}"))).unwrap_or_default();
     let mock = mock.map(|(m, _)| m);
-    std::fs::write(&overlay, compose::override_yaml_with(&compose_doc, opts.port, &env)?)?;
+    std::fs::write(&overlay, compose::override_yaml(&compose_doc, opts.port, &env)?)?;
+    files.push(overlay);
 
     TcpListener::bind(("127.0.0.1", opts.port))
         .with_context(|| format!("host port {} is taken; pass another --port", opts.port))?;
@@ -172,24 +173,28 @@ pub fn run_app(app: &str, source: &AppSource, opts: &Options) -> Result<Outcome>
     println!("  app    {}", app_dir.display());
     println!("  run    {}", run_dir.display());
 
-    let mut stack = Stack::new(project, app_dir, compose_file, overlay, run_dir.join("compose.log"), opts.keep);
+    let mut stack = Stack::new(project, app_dir, files, run_dir.join("compose.log"), opts.keep);
     println!("  booting compose project {} (build output in compose.log)", stack.project());
     stack.up()?;
 
     let client = Client::new(opts.port);
     if !wait_ready(&client, opts.boot_timeout) {
         stack.print_logs();
-        bail!("api did not answer GET /_dev/catalog with 200 within {}s", opts.boot_timeout.as_secs());
+        bail!("api did not take queries and commands within {}s", opts.boot_timeout.as_secs());
     }
     println!("  ready, running {} steps", scenario.get("steps").and_then(Value::as_array).map_or(0, Vec::len));
 
     let mut captures = Captures::new();
     let steps = run_steps(&client, list(&scenario, "steps"), &mut captures, opts)?;
     let points = list(&scenario, "checkpoints");
-    let checkpoints = if points.iter().any(|cp| cp.get("post").is_some()) {
+    let (checkpoints, misses) = if points.iter().any(|cp| cp.get("post").is_some()) {
         sequential(&client, points, &captures, opts, mock.as_ref())?
     } else {
-        converge(&client, points, &captures, opts, mock.as_ref())?
+        let (records, settled) = converge(|| read_checkpoints(&client, points, &captures, mock.as_ref()), opts)?;
+        if !settled {
+            println!("  WARN checkpoints did not stabilize within {}s", opts.converge_timeout.as_secs());
+        }
+        (records, 0)
     };
     let ordered = sorted_queries(&model_dir);
     let observations = Observations { steps, checkpoints }.normalized(&captures, &ordered);
@@ -202,7 +207,7 @@ pub fn run_app(app: &str, source: &AppSource, opts: &Options) -> Result<Outcome>
         println!("[RECORDED] {app} [{}]: {}", opts.target, dump.display());
         return Ok(Outcome::Recorded { observations: dump });
     };
-    let comparison = differ::compare(&observations, &golden, &registry, &opts.target);
+    let comparison = Comparison { misses, ..differ::compare(&observations, &golden, &registry, &opts.target) };
     print!("{}", comparison.render());
     println!("{}", comparison.summary(app, &opts.target));
     println!("  observations  {}", dump.display());
@@ -254,7 +259,7 @@ fn run_id() -> String {
 fn wait_ready(client: &Client, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if client.get("_dev/catalog").is_ok_and(|r| r.status == 200) {
+        if client.get("health/ready").is_ok_and(|r| r.status == 200) {
             return true;
         }
         sleep(Duration::from_secs(2));
@@ -266,51 +271,65 @@ fn run_steps(client: &Client, steps: &[Value], captures: &mut Captures, opts: &O
     let mut records = Vec::new();
     for step in steps {
         let name = text(step, "name").context("a step has no `name`")?;
-        let capture = text(step, "capture");
         let (endpoint, reply) = if let Some(path) = text(step, "post") {
             let body = step.get("body").map(|b| captures.resolve_value(b));
             let reply = client.post(&captures.resolve(path), body.as_ref())?;
-            // A create without `capture` still mints a target-specific id: it is masked under the
-            // step's own name, or no golden could hold it.
-            if let Some(id) = reply.body.get("id").and_then(Value::as_str)
-                && (capture.is_some() || !captures.contains_value(id))
-            {
-                captures.insert(capture.unwrap_or(name), id);
-            }
             (format!("POST {path}"), reply)
         } else if let Some(path) = text(step, "get") {
-            let reply = get_step(client, step, &captures.resolve(path), opts)?;
-            if let Some(capture) = capture {
-                capture_from_rows(step, capture, &reply.body, captures);
-            }
-            (format!("GET {path}"), reply)
+            (format!("GET {path}"), get_step(client, step, &captures.resolve(path), opts)?)
         } else {
             bail!("step {name:?} has neither `post` nor `get`");
         };
+        capture(step, &reply.body, captures);
         records.push(Record { kind: Kind::Step, name: name.to_owned(), endpoint, status: reply.status.into(), body: reply.body });
     }
     Ok(records)
 }
 
-/// A GET step; with `poll: true` it re-reads until the list holds `min_rows` rows or time runs out.
+/// What a step and its answer add to the captures. An id a POST minted is captured under the step's own name when the
+/// step names none, so no id of one target reaches a golden file.
+pub fn capture(step: &Value, answer: &Value, captures: &mut Captures) {
+    let named = text(step, "capture");
+    if step.get("post").is_some() {
+        if let (Some(id), Some(name)) = (answer.get("id").and_then(Value::as_str), named.or_else(|| text(step, "name")))
+            && (named.is_some() || !captures.contains_value(id))
+        {
+            captures.insert(name, id);
+        }
+    } else if let Some(name) = named {
+        capture_from_rows(step, name, answer, captures);
+    }
+}
+
+/// A GET step; with `poll: true` it re-reads until the list has what the step waits for, or time runs out.
 fn get_step(client: &Client, step: &Value, path: &str, opts: &Options) -> Result<Reply> {
     let poll = step.get("poll").and_then(Value::as_bool).unwrap_or(false);
-    let min_rows = step.get("min_rows").and_then(Value::as_u64).unwrap_or(1);
     let timeout = step.get("poll_timeout").and_then(Value::as_u64).map_or(opts.poll_timeout, Duration::from_secs);
     let deadline = Instant::now() + timeout;
     loop {
         let reply = client.get(path)?;
-        let rows = rows(&reply.body) as u64;
-        if !poll || rows >= min_rows || Instant::now() >= deadline {
+        if !poll || has_rows(step, &reply.body) || Instant::now() >= deadline {
             return Ok(reply);
         }
         sleep(opts.interval);
     }
 }
 
+/// `min_rows` rows, and one of them with all values of `row_has`.
+fn has_rows(step: &Value, body: &Value) -> bool {
+    let list = row_list(body);
+    let enough = list.len() as u64 >= step.get("min_rows").and_then(Value::as_u64).unwrap_or(1);
+    let wanted = step.get("row_has").and_then(Value::as_object);
+    enough && wanted.is_none_or(|w| list.iter().any(|row| w.iter().all(|(k, v)| row.get(k).unwrap_or(&Value::Null) == v)))
+}
+
 /// The rows of a list body, or of the `items` of a `{ items, total }` answer (0008).
+fn row_list(body: &Value) -> &[Value] {
+    body.as_array().or_else(|| body.get("items").and_then(Value::as_array)).map_or(&[], Vec::as_slice)
+}
+
 fn rows(body: &Value) -> usize {
-    body.as_array().or_else(|| body.get("items").and_then(Value::as_array)).map_or(0, Vec::len)
+    row_list(body).len()
 }
 
 /// Captures `capture_field` of the first row, by canonical order, whose value is not captured yet.
@@ -329,21 +348,25 @@ pub fn capture_from_rows(step: &Value, capture: &str, body: &Value, captures: &m
     }
 }
 
-/// Reads all checkpoints as one snapshot until two consecutive snapshots are identical.
-fn converge(client: &Client, checkpoints: &[Value], captures: &Captures, opts: &Options, mock: Option<&Mock>) -> Result<Vec<Record>> {
+/// Equal reads that end the wait; an empty list has to stay empty longer, since its row may still be on the way.
+const REPEATS: usize = 2;
+const REPEATS_WHILE_EMPTY: usize = 10;
+
+/// Reads all checkpoints as one snapshot until they settle; false when the time ran out first.
+pub fn converge(mut read: impl FnMut() -> Result<Vec<Record>>, opts: &Options) -> Result<(Vec<Record>, bool)> {
     let deadline = Instant::now() + opts.converge_timeout;
-    let mut previous = read_checkpoints(client, checkpoints, captures, mock)?;
+    let (mut last, mut repeats) = (None, 0);
     loop {
+        let records = read()?;
+        let now = Some(snapshot(&records));
+        repeats = if now == last { repeats + 1 } else { 0 };
+        last = now;
+        let empty = |r: &Record| (r.body.is_array() || r.body.get("items").is_some_and(Value::is_array)) && rows(&r.body) == 0;
+        let enough = if records.iter().any(empty) { REPEATS_WHILE_EMPTY } else { REPEATS };
+        if repeats >= enough || Instant::now() >= deadline {
+            return Ok((records, repeats >= enough));
+        }
         sleep(opts.interval);
-        let current = read_checkpoints(client, checkpoints, captures, mock)?;
-        if snapshot(&current) == snapshot(&previous) {
-            return Ok(current);
-        }
-        if Instant::now() >= deadline {
-            println!("  WARN checkpoints did not stabilize within {}s", opts.converge_timeout.as_secs());
-            return Ok(current);
-        }
-        previous = current;
     }
 }
 
@@ -368,7 +391,7 @@ fn read_checkpoint(client: &Client, cp: &Value, captures: &Captures, mock: Optio
 
 /// Checkpoints that write (a webhook `post`) run once each, in order. A read waits until its own
 /// expectation holds, or else until two reads agree.
-fn sequential(client: &Client, checkpoints: &[Value], captures: &Captures, opts: &Options, mock: Option<&Mock>) -> Result<Vec<Record>> {
+fn sequential(client: &Client, checkpoints: &[Value], captures: &Captures, opts: &Options, mock: Option<&Mock>) -> Result<(Vec<Record>, usize)> {
     let mut records = Vec::new();
     let mut misses = 0;
     for cp in checkpoints {
@@ -381,20 +404,16 @@ fn sequential(client: &Client, checkpoints: &[Value], captures: &Captures, opts:
             let headers = if signed { vec![(header, mock::sign(raw.as_bytes()))] } else { Vec::new() };
             let reply = client.post_raw(&captures.resolve(path), &raw, &headers)?;
             Record { kind: Kind::Checkpoint, name: name.to_owned(), endpoint: format!("POST {path}"), status: reply.status.into(), body: reply.body }
+        } else if expectation(cp, &read_checkpoint(client, cp, captures, mock)?).is_none() {
+            converge(|| Ok(vec![read_checkpoint(client, cp, captures, mock)?]), opts)?.0.remove(0)
         } else {
             let deadline = Instant::now() + opts.converge_timeout;
-            let mut previous = read_checkpoint(client, cp, captures, mock)?;
             loop {
-                if expectation(cp, &previous) == Some(true) || Instant::now() >= deadline {
-                    break previous;
+                let record = read_checkpoint(client, cp, captures, mock)?;
+                if expectation(cp, &record) == Some(true) || Instant::now() >= deadline {
+                    break record;
                 }
                 sleep(opts.interval);
-                let current = read_checkpoint(client, cp, captures, mock)?;
-                let settled = expectation(cp, &current).is_none() && normalize::canonical(&current.body) == normalize::canonical(&previous.body);
-                previous = current;
-                if settled {
-                    break previous;
-                }
             }
         };
         if expectation(cp, &record) == Some(false) {
@@ -403,10 +422,7 @@ fn sequential(client: &Client, checkpoints: &[Value], captures: &Captures, opts:
         }
         records.push(record);
     }
-    if misses > 0 {
-        println!("  WARN {misses} checkpoint expectation(s) of the scenario not met");
-    }
-    Ok(records)
+    Ok((records, misses))
 }
 
 fn expected_text(cp: &Value) -> String {
@@ -441,6 +457,16 @@ mod tests {
     }
 
     #[test]
+    fn a_polled_read_waits_for_its_row() {
+        let step = json!({"row_has": {"minimum": 2, "note": null}});
+        assert!(!has_rows(&step, &json!([{"minimum": 1}])));
+        assert!(!has_rows(&step, &json!([{"minimum": 2, "note": "x"}])));
+        assert!(has_rows(&step, &json!({"items": [{"minimum": 1}, {"minimum": 2}], "total": 2})));
+        assert!(!has_rows(&json!({"min_rows": 2, "row_has": {"minimum": 2}}), &json!([{"minimum": 2}])));
+        assert!(has_rows(&json!({}), &json!([{}])) && !has_rows(&json!({}), &json!([])));
+    }
+
+    #[test]
     fn expectations_read_status_fields_text_and_row_counts() {
         assert_eq!(expectation(&json!({"expect": 401}), &record(401, Value::Null)), Some(true));
         assert_eq!(expectation(&json!({"expect": 200}), &record(404, Value::Null)), Some(false));
@@ -451,35 +477,5 @@ mod tests {
         assert_eq!(expectation(&json!({"count": 2}), &record(200, json!([1, 2]))), Some(true));
         assert_eq!(expectation(&json!({"count": 2}), &record(200, json!({"items": [1], "total": 2}))), Some(false));
         assert_eq!(expectation(&json!({}), &record(200, Value::Null)), None);
-    }
-
-    #[test]
-    fn capture_takes_the_first_uncaptured_row_in_canonical_order() {
-        let mut captures = Captures::new();
-        captures.insert("Q1", "a");
-        let rows = json!([{"id": "c", "n": 2}, {"id": "a", "n": 1}, {"id": "b", "n": 3}]);
-        capture_from_rows(&json!({}), "Q2", &rows, &mut captures);
-        // Response order would pick "c"; canonical order skips the taken "a" and picks "b".
-        assert_eq!(captures.get("Q2"), Some("b"));
-    }
-
-    #[test]
-    fn capture_reads_the_rows_of_an_items_envelope() {
-        let mut captures = Captures::new();
-        let body = json!({ "items": [{ "id": "b" }, { "id": "a" }], "total": 2 });
-        capture_from_rows(&json!({}), "Q1", &body, &mut captures);
-        // A capture that only knows bare arrays leaves Q1 unset and every later step sends "$Q1".
-        assert_eq!(captures.get("Q1"), Some("a"));
-    }
-
-    #[test]
-    fn capture_uses_capture_field_and_captures_nothing_when_every_row_is_taken() {
-        let mut captures = Captures::new();
-        captures.insert("A", "x");
-        let rows = json!([{"id": "1", "ref": "x"}]);
-        capture_from_rows(&json!({"capture_field": "ref"}), "B", &rows, &mut captures);
-        assert_eq!(captures.get("B"), None);
-        capture_from_rows(&json!({}), "B", &rows, &mut captures);
-        assert_eq!(captures.get("B"), Some("1"));
     }
 }

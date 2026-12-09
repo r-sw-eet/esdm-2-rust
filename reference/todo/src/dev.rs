@@ -16,7 +16,7 @@ const WINDOW: usize = 50;
 const CATALOG: &str = include_str!("../catalog.json");
 const BPMN: &str = include_str!("../bpmn.xml");
 
-/// The 0004 dev contract for an external domain console. Never expose it in production.
+/// The 1003 dev contract for an external domain console. Never expose it in production.
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/_dev/catalog", get(|| async { ([(header::CONTENT_TYPE, "application/json")], CATALOG) }))
@@ -24,7 +24,7 @@ pub fn router() -> Router<AppState> {
         .route("/_dev/events", get(events))
 }
 
-/// The newest events in the uniform 0004 row shape, newest first.
+/// The newest events in the uniform 1003 row shape, newest first.
 async fn events(State(app): State<AppState>) -> Result<impl IntoResponse, ApiError> {
     let options = ReadEventsOptions { recursive: true, ..Default::default() };
     let mut stream = app.store.client().read_events("/", Some(options)).await.map_err(Box::new)?;

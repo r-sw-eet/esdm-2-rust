@@ -1,7 +1,7 @@
 apiVersion: schema.esdm.io/core/v1
 kind: domain
 name: factory
-description: 'Generated from a BPMN model (proposal 0003).'
+description: 'Generated from a BPMN model (proposal 2001).'
 ---
 apiVersion: schema.esdm.io/core/v1
 kind: bounded-context
@@ -41,6 +41,11 @@ state:
     - product
     - quantity
     - creditOk
+invariants:
+  - name: an-unreviewed-order-cannot-be-confirmed
+    rule: an unreviewed order cannot be confirmed
+  - name: an-order-without-approved-credit-cannot-be-confirmed
+    rule: an order without approved credit cannot be confirmed
 ---
 apiVersion: schema.esdm.io/core/v1
 kind: event
@@ -330,6 +335,9 @@ state:
   required:
     - id
     - orderId
+invariants:
+  - name: production-that-has-not-started-cannot-be-finished
+    rule: production that has not started cannot be finished
 ---
 apiVersion: schema.esdm.io/core/v1
 kind: event
@@ -549,6 +557,11 @@ state:
     - id
     - workorderId
     - defects
+invariants:
+  - name: an-inspection-with-no-recorded-result-cannot-pass
+    rule: an inspection with no recorded result cannot pass
+  - name: an-inspection-with-open-defects-cannot-pass
+    rule: an inspection with open defects cannot pass
 ---
 apiVersion: schema.esdm.io/core/v1
 kind: event
@@ -822,6 +835,11 @@ state:
     - id
     - inspectionId
     - weight
+invariants:
+  - name: an-unpacked-shipment-cannot-be-shipped
+    rule: an unpacked shipment cannot be shipped
+  - name: a-shipment-with-no-weight-cannot-be-shipped
+    rule: a shipment with no weight cannot be shipped
 ---
 apiVersion: schema.esdm.io/core/v1
 kind: event
@@ -1055,6 +1073,11 @@ state:
     - shipmentId
     - amount
     - paidAmount
+invariants:
+  - name: an-invoice-with-no-recorded-payment-cannot-be-settled
+    rule: an invoice with no recorded payment cannot be settled
+  - name: an-invoice-paid-below-its-amount-cannot-be-settled
+    rule: an invoice paid below its amount cannot be settled
 ---
 apiVersion: schema.esdm.io/core/v1
 kind: event

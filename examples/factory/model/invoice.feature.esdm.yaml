@@ -72,7 +72,7 @@ scenarios:
       command: settle-invoice
       data: { id: "f0000000-0000-0000-0000-000000000005" }
     then:
-      rejection: { reason: an invoice with no recorded payment cannot be settled }
+      rejection: { invariant: an-invoice-with-no-recorded-payment-cannot-be-settled }
 
   # FEEL guard: settle-invoice admits `when paidAmount >= amount`; here 100 < 250.
   - name: reject-settling-an-underpaid-invoice
@@ -87,4 +87,4 @@ scenarios:
       command: settle-invoice
       data: { id: "f0000000-0000-0000-0000-000000000005" }
     then:
-      rejection: { reason: an invoice paid below its amount cannot be settled }
+      rejection: { invariant: an-invoice-paid-below-its-amount-cannot-be-settled }

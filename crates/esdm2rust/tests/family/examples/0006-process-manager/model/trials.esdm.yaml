@@ -1,0 +1,243 @@
+apiVersion: schema.esdm.io/core/v1
+kind: domain
+name: trials
+description: >-
+  A new account tries a plan. When a trial of a paid plan ends without a subscription, the
+  account moves to the free plan. The rule runs today in a product as a daily scheduled job.
+---
+apiVersion: schema.esdm.io/core/v1
+kind: bounded-context
+name: billing
+scope:
+  domain: trials
+---
+apiVersion: schema.esdm.io/core/v1
+kind: aggregate
+name: account
+scope:
+  domain: trials
+  boundedContext: billing
+identifiedBy:
+  source: state
+  field: id
+state:
+  type: object
+  properties:
+    id: { type: string }
+    plan: { type: string }
+  required: [id, plan]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: trial-started
+scope:
+  domain: trials
+  boundedContext: billing
+  aggregate: account
+data:
+  type: object
+  properties:
+    id: { type: string }
+    plan: { type: string }
+    paid: { type: boolean }
+  required: [id, plan, paid]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: subscribed
+scope:
+  domain: trials
+  boundedContext: billing
+  aggregate: account
+data:
+  type: object
+  properties:
+    id: { type: string }
+    plan: { type: string }
+  required: [id, plan]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: moved-to-free-plan
+scope:
+  domain: trials
+  boundedContext: billing
+  aggregate: account
+data:
+  type: object
+  properties:
+    id: { type: string }
+    plan: { type: string, default: free }
+  required: [id, plan]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: start-trial
+scope:
+  domain: trials
+  boundedContext: billing
+  aggregate: account
+data:
+  type: object
+  properties:
+    plan: { type: string }
+    paid: { type: boolean }
+  required: [plan, paid]
+publishes:
+  - trial-started
+---
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: subscribe
+scope:
+  domain: trials
+  boundedContext: billing
+  aggregate: account
+data:
+  type: object
+  properties:
+    id: { type: string }
+    plan: { type: string }
+  required: [id, plan]
+publishes:
+  - subscribed
+---
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: move-to-free-plan
+scope:
+  domain: trials
+  boundedContext: billing
+  aggregate: account
+# The plan travels as data with a default, so no generator has to read the projection prose.
+data:
+  type: object
+  properties:
+    id: { type: string }
+    plan: { type: string, default: free }
+  required: [id]
+publishes:
+  - moved-to-free-plan
+---
+# Proposal 0006: what this process manager compiles to is specified there. The rules are FEEL
+# (proposal 0002), declared for the whole document by the `lang` annotation.
+apiVersion: schema.esdm.io/core/v1
+kind: process-manager
+name: trial-expiry
+description: >-
+  Moves an account to the free plan when its paid trial ends without a subscription. The product
+  this comes from runs a 4-week trial; this model says 3 seconds, so the conformance scenario can
+  watch the timer fire.
+metadata:
+  annotations:
+    esdm-extensions.io/lang: feel
+scope:
+  domain: trials
+deliveryGuarantee: at-least-once
+idempotency:
+  owner: self
+  strategy: >-
+    The instance skips an event at or below the position it last applied. move-to-free-plan is
+    admitted only from trial and subscribed, so a repeated move is rejected by the account itself.
+correlatedBy:
+  source: event-field
+  field: id
+state:
+  type: object
+  properties:
+    id: { type: string }
+    paid: { type: boolean }
+    outcome: { type: string }
+startsWhen:
+  - { boundedContext: billing, aggregate: account, event: trial-started }
+endsWhen:
+  - { name: decided, condition: state.outcome != null }
+  - { name: free-trial, condition: state.paid = false }
+timers:
+  - name: trial-end
+    after: { value: 3, unit: seconds }
+reactions:
+  - when: { boundedContext: billing, aggregate: account, event: trial-started }
+    rule: "{ set: { paid: event.paid } }"
+    setTimers: [trial-end]
+  - when: { boundedContext: billing, aggregate: account, event: subscribed }
+    rule: '{ set: { outcome: "subscribed" } }'
+  - when: { boundedContext: billing, aggregate: account, event: moved-to-free-plan }
+    rule: '{ set: { outcome: "free plan" } }'
+  - when: { timer: trial-end }
+    rule: |
+      {
+        set:  { outcome: "expired" },
+        emit: { "move-to-free-plan": { id: state.id } }
+      }
+    emits:
+      - { boundedContext: billing, aggregate: account, command: move-to-free-plan }
+---
+apiVersion: schema.esdm.io/core/v1
+kind: read-model
+name: accounts
+scope:
+  domain: trials
+  boundedContext: billing
+paradigm: tabular
+schema:
+  type: object
+  properties:
+    id: { type: string }
+    plan: { type: string }
+  required: [id, plan]
+projections:
+  - boundedContext: billing
+    aggregate: account
+    event: trial-started
+    rule: Insert a row with id and plan.
+  - boundedContext: billing
+    aggregate: account
+    event: subscribed
+    rule: Set plan to the event's plan.
+  - boundedContext: billing
+    aggregate: account
+    event: moved-to-free-plan
+    rule: Set plan to the event's plan.
+---
+apiVersion: schema.esdm.io/core/v1
+kind: read-model
+name: free-plan-moves
+scope:
+  domain: trials
+  boundedContext: billing
+paradigm: tabular
+schema:
+  type: object
+  properties:
+    id: { type: string }
+  required: [id]
+projections:
+  - boundedContext: billing
+    aggregate: account
+    event: moved-to-free-plan
+    rule: Insert a row with id when an account moves to the free plan.
+---
+apiVersion: schema.esdm.io/core/v1
+kind: query
+name: list-accounts
+scope:
+  domain: trials
+  boundedContext: billing
+readModel: accounts
+result:
+  type: array
+  items:
+    type: object
+---
+apiVersion: schema.esdm.io/core/v1
+kind: query
+name: list-free-plan-moves
+scope:
+  domain: trials
+  boundedContext: billing
+readModel: free-plan-moves
+result:
+  type: array
+  items:
+    type: object

@@ -53,6 +53,12 @@ pub fn is_optional_input(field: &Field) -> bool {
     !field.required && !field.has_default
 }
 
+/// The optional fields with a type of a command, in their wire form, as a Rust slice: a mapped null leaves them out.
+pub fn optional_fields(schema: &esdm_model::Schema) -> String {
+    let names: Vec<String> = schema.fields.iter().filter(|f| !f.required && f.json_type != "mixed").map(|f| rust_string(&key(&f.name))).collect();
+    format!("&[{}]", names.join(", "))
+}
+
 /// The Rust value of a field's model default, or the type's empty value.
 pub fn default_literal(field: &Field) -> String {
     let value = if field.has_default { &field.default } else { &Value::Null };

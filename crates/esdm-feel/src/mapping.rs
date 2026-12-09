@@ -54,7 +54,11 @@ pub fn parse_mapping(source: &str) -> Result<Mapping, ParseError> {
         if entries.iter().any(|(k, _)| k == key) {
             return Err(ParseError::new(format!("Mapping assigns \"{key}\" twice")));
         }
-        entries.push((key.to_owned(), parse(&entry[colon + 1..])?));
+        let value = parse(&entry[colon + 1..])?;
+        if value.has_context() {
+            return Err(ParseError::context());
+        }
+        entries.push((key.to_owned(), value));
     }
 
     if entries.is_empty() {

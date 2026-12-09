@@ -1,0 +1,40 @@
+{
+  "suite": "check-payload",
+  "function": "write.check_payload",
+  "description": "A payload against the JSON Schema in data. value accepted: the payload is taken unchanged, undeclared keys included. error: refused, never coerced; path leads to the offending value. The same answers hold for an event that is written, for a stored event that is read and for a command input.",
+  "data": {
+    "schema": {"type":"object","properties":{"name":{"type":"string"},"year":{"type":"integer"},"price":{"type":"number"},"open":{"type":"boolean"},"codes":{"type":"array","items":{"type":"string"}},"lines":{"type":"array","items":{"type":"object","properties":{"sku":{"type":"string"},"count":{"type":"integer"}},"required":["sku"]}},"address":{"type":"object","properties":{"city":{"type":"string"},"geo":{"type":"object","properties":{"lat":{"type":"number"}},"required":["lat"]}},"required":["city"]}},"required":["name"]}
+  },
+  "cases": [
+    {"id":"only-the-required-field","input":{"payload":{"name":"A"}},"expect":{"value":"accepted"}},
+    {"id":"every-field","input":{"payload":{"name":"A","year":2005,"price":1.5,"open":false,"codes":["a","b"],"lines":[{"sku":"x","count":2},{"sku":"y"}],"address":{"city":"Habel","geo":{"lat":51.4}}}},"expect":{"value":"accepted"}},
+    {"id":"whole-number-for-a-number","input":{"payload":{"name":"A","price":2}},"expect":{"value":"accepted"}},
+    {"id":"integer-written-with-a-fraction-of-zero","input":{"payload":{"name":"A","year":12.0}},"expect":{"value":"accepted"}},
+    {"id":"empty-text","input":{"payload":{"name":""}},"expect":{"value":"accepted"}},
+    {"id":"empty-array","input":{"payload":{"name":"A","codes":[]}},"expect":{"value":"accepted"}},
+    {"id":"undeclared-key","input":{"payload":{"name":"A","colour":"red"}},"expect":{"value":"accepted"}},
+    {"id":"undeclared-nested-key","input":{"payload":{"name":"A","address":{"city":"Habel","zip":"58095"}}},"expect":{"value":"accepted"}},
+    {"id":"missing-required","input":{"payload":{"year":1}},"expect":{"error":"SCHEMA_MISMATCH","path":["name"]}},
+    {"id":"number-for-text","input":{"payload":{"name":7}},"expect":{"error":"SCHEMA_MISMATCH","path":["name"]}},
+    {"id":"text-for-integer","input":{"payload":{"name":"A","year":"12"}},"expect":{"error":"SCHEMA_MISMATCH","path":["year"]}},
+    {"id":"fraction-for-integer","input":{"payload":{"name":"A","year":12.5}},"expect":{"error":"SCHEMA_MISMATCH","path":["year"]}},
+    {"id":"boolean-for-integer","input":{"payload":{"name":"A","year":true}},"expect":{"error":"SCHEMA_MISMATCH","path":["year"]}},
+    {"id":"boolean-for-number","input":{"payload":{"name":"A","price":true}},"expect":{"error":"SCHEMA_MISMATCH","path":["price"]}},
+    {"id":"text-for-number","input":{"payload":{"name":"A","price":"1.5"}},"expect":{"error":"SCHEMA_MISMATCH","path":["price"]}},
+    {"id":"number-for-boolean","input":{"payload":{"name":"A","open":1}},"expect":{"error":"SCHEMA_MISMATCH","path":["open"]}},
+    {"id":"text-for-boolean","input":{"payload":{"name":"A","open":"true"}},"expect":{"error":"SCHEMA_MISMATCH","path":["open"]}},
+    {"id":"text-for-array","input":{"payload":{"name":"A","codes":"a"}},"expect":{"error":"SCHEMA_MISMATCH","path":["codes"]}},
+    {"id":"wrong-array-item","input":{"payload":{"name":"A","codes":["CT-1",7]}},"expect":{"error":"SCHEMA_MISMATCH","path":["codes",1]}},
+    {"id":"null-array-item","input":{"payload":{"name":"A","codes":[null]}},"expect":{"error":"SCHEMA_MISMATCH","path":["codes",0]}},
+    {"id":"array-for-object","input":{"payload":{"name":"A","address":[]}},"expect":{"error":"SCHEMA_MISMATCH","path":["address"]}},
+    {"id":"wrong-field-in-an-item","input":{"payload":{"name":"A","lines":[{"sku":"x"},{"sku":"y","count":"2"}]}},"expect":{"error":"SCHEMA_MISMATCH","path":["lines",1,"count"]}},
+    {"id":"missing-field-in-an-item","input":{"payload":{"name":"A","lines":[{"count":2}]}},"expect":{"error":"SCHEMA_MISMATCH","path":["lines",0,"sku"]}},
+    {"id":"missing-nested-required","input":{"payload":{"name":"A","address":{}}},"expect":{"error":"SCHEMA_MISMATCH","path":["address","city"]}},
+    {"id":"wrong-type-two-levels-down","input":{"payload":{"name":"A","address":{"city":"Habel","geo":{"lat":"51"}}}},"expect":{"error":"SCHEMA_MISMATCH","path":["address","geo","lat"]}},
+    {"id":"null-for-required","input":{"payload":{"name":null}},"expect":{"error":"SCHEMA_MISMATCH","path":["name"]}},
+    {"id":"null-for-optional","input":{"payload":{"name":"A","year":null}},"expect":{"error":"SCHEMA_MISMATCH","path":["year"]}},
+    {"id":"payload-is-an-array","input":{"payload":[]},"expect":{"error":"SCHEMA_MISMATCH","path":[]}},
+    {"id":"payload-is-text","input":{"payload":"x"},"expect":{"error":"SCHEMA_MISMATCH","path":[]}},
+    {"id":"payload-is-null","input":{"payload":null},"expect":{"error":"SCHEMA_MISMATCH","path":[]}}
+  ]
+}

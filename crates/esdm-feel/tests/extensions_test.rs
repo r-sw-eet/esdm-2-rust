@@ -4,7 +4,7 @@
 #[path = "../runtime/feel_runtime.rs"]
 mod feel_runtime;
 
-use esdm_feel::{Binding, Emitter, FeelType, Node, parse, validation_errors};
+use esdm_feel::{Binding, Emitter, FeelType, Names, Node, Type, Wanted, parse, read, schema_type};
 use feel_runtime as rt;
 use serde_json::{Value, json};
 
@@ -19,17 +19,24 @@ fn squash(code: &str) -> String {
     code.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
+fn names() -> Names {
+    let events = json!({ "type": "array", "items": { "type": "object", "properties": { "type": { "type": "string" }, "data": { "type": "object" } } } });
+    [("events", schema_type(events.as_object().unwrap())), ("email", Type::Any), ("state", Type::Any), ("districts", Type::Any)].into_iter().collect()
+}
+
 fn emitted(feel: &str) -> String {
-    squash(&Emitter::new("rt").value(&parse(feel).unwrap(), &scope).unwrap())
+    let (node, errors) = read(feel, &names(), Wanted::Value);
+    assert_eq!(errors, Vec::<String>::new());
+    squash(&Emitter::new("rt").value(&node.unwrap(), &scope).unwrap())
 }
 
 #[test]
 fn a_list_filter_counts_only_the_items_whose_properties_match() {
     let feel = r#"count(events[type = "registered"]) - count(events[type = "removed"]) <= 1"#;
-    let code = stringify!(rt::le(&rt::sub(&rt::count(&rt::filter(&rt::val(&events), |_feel_item0: &rt::Value| rt::truthy(&rt::eq(&rt::member_or(_feel_item0, "type", || rt::Value::Null), &rt::Value::from("registered"))))), &rt::count(&rt::filter(&rt::val(&events), |_feel_item0: &rt::Value| rt::truthy(&rt::eq(&rt::member_or(_feel_item0, "type", || rt::Value::Null), &rt::Value::from("removed")))))), &rt::Value::from(1_i64)));
+    let code = stringify!(rt::le(&rt::sub(&rt::count(&rt::filter(&rt::val(&events), |_feel_item0: &rt::Value| rt::truthy(&rt::eq(&rt::property(_feel_item0, "type"), &rt::Value::from("registered"))))), &rt::count(&rt::filter(&rt::val(&events), |_feel_item0: &rt::Value| rt::truthy(&rt::eq(&rt::property(_feel_item0, "type"), &rt::Value::from("removed")))))), &rt::Value::from(1_i64)));
     assert_eq!(emitted(feel), squash(code));
     let check = |events: Value| -> Value {
-        rt::le(&rt::sub(&rt::count(&rt::filter(&rt::val(&events), |_feel_item0: &rt::Value| rt::truthy(&rt::eq(&rt::member_or(_feel_item0, "type", || rt::Value::Null), &rt::Value::from("registered"))))), &rt::count(&rt::filter(&rt::val(&events), |_feel_item0: &rt::Value| rt::truthy(&rt::eq(&rt::member_or(_feel_item0, "type", || rt::Value::Null), &rt::Value::from("removed")))))), &rt::Value::from(1_i64))
+        rt::le(&rt::sub(&rt::count(&rt::filter(&rt::val(&events), |_feel_item0: &rt::Value| rt::truthy(&rt::eq(&rt::property(_feel_item0, "type"), &rt::Value::from("registered"))))), &rt::count(&rt::filter(&rt::val(&events), |_feel_item0: &rt::Value| rt::truthy(&rt::eq(&rt::property(_feel_item0, "type"), &rt::Value::from("removed")))))), &rt::Value::from(1_i64))
     };
     // A filter that ignored its condition would count 3 - 3 and let the third holder through.
     let two_holders = json!([{"type": "registered"}, {"type": "removed"}, {"type": "registered"}, {"type": "registered"}]);
@@ -38,18 +45,16 @@ fn a_list_filter_counts_only_the_items_whose_properties_match() {
 }
 
 #[test]
-fn an_item_property_shadows_an_outer_name_and_an_absent_one_falls_back_to_it() {
-    let code = emitted(r#"count(events[data.email = email])"#);
-    assert!(code.contains(r#"rt::member_or(_feel_item0,"email",||rt::val(&email))"#) || code.contains("rt::property"), "{code}");
-    let events = json!([{"data": {"email": "a"}}, {"data": {"email": "b"}}]);
-    let email = json!("a");
-    let got = rt::count(&rt::filter(&rt::val(&events), |_feel_item0: &rt::Value| {
-        rt::truthy(&rt::eq(&rt::property(&rt::member_or(_feel_item0, "data", || rt::Value::Null), "email"), &rt::val(&email)))
-    }));
-    assert_eq!(got, json!(1));
-    // `email` is no property of the item, so the outer key decides; a wrong lookup would give null.
-    assert_eq!(rt::member_or(&json!({"type": "x"}), "email", || email.clone()), json!("a"));
-    assert_eq!(rt::member_or(&json!({"email": "b"}), "email", || email.clone()), json!("b"));
+fn a_declared_property_of_the_item_shadows_an_outer_name() {
+    let code = emitted("count(events[data.email = email])");
+    assert!(code.contains(r#"rt::eq(&rt::property(&rt::property(_feel_item0,"data"),"email"),&rt::val(&email))"#), "{code}");
+    let nested = emitted("count(events[count(events[item.type = type]) = 1])");
+    assert!(nested.contains(r#"rt::eq(&rt::property(&rt::val(_feel_item1),"type"),&rt::property(_feel_item1,"type"))"#), "{nested}");
+}
+
+#[test]
+fn an_unchecked_filter_is_not_compiled() {
+    assert!(Emitter::new("rt").value(&parse("count(events[type = 1])").unwrap(), &scope).is_err());
 }
 
 #[test]
@@ -70,11 +75,7 @@ fn a_context_literal_keeps_string_keys_and_nests() {
     assert_eq!(keys, ["set", "emit"]);
     let Node::Context(emit) = &entries[1].1 else { panic!("emit is no context") };
     assert_eq!(emit[0].0, "move-to-free-plan");
-    let code = emitted(r#"{ id: state.id, n: 1 }"#);
-    assert_eq!(code, squash(r#"rt::context(vec![("id", rt::property(&rt::val(&state), "id")), ("n", rt::Value::from(1_i64))])"#));
-    let state = json!({"id": "A"});
-    let value = rt::context(vec![("id", rt::property(&rt::val(&state), "id")), ("n", rt::Value::from(1_i64))]);
-    assert_eq!(serde_json::to_string(&value).unwrap(), r#"{"id":"A","n":1}"#);
+    assert_eq!(read("{ id: state.id }", &names(), Wanted::Value).1, ["a context literal is no value inside an expression"]);
 }
 
 #[test]
@@ -86,7 +87,9 @@ fn malformed_contexts_and_filters_are_parse_errors() {
 }
 
 #[test]
-fn a_filter_binds_its_list_but_not_the_item_names() {
-    assert!(validation_errors(&parse(r#"count(events[type = "x"])"#).unwrap(), &["events"], &[]).is_empty());
-    assert_eq!(validation_errors(&parse(r#"count(nope[type = "x"])"#).unwrap(), &["events"], &[]), ["unknown field \"nope\""]);
+fn a_filter_binds_its_list_and_the_names_of_its_items() {
+    let errors = |feel: &str| read(feel, &names(), Wanted::Value).1;
+    assert!(errors(r#"count(events[type = "x"])"#).is_empty());
+    assert_eq!(errors(r#"count(nope[type = "x"])"#)[0], "unknown field \"nope\"");
+    assert_eq!(errors(r#"count(events[kind = "x"])"#), ["unknown field \"kind\""]);
 }

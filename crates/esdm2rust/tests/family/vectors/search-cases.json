@@ -1,0 +1,74 @@
+{
+  "suite": "search-cases",
+  "function": "query.run",
+  "description": "Single searches of examples/0009 over small sets of rows. The answer is written with the ids of its items.",
+  "data": {
+    "four": [
+      {"slug":"s","city":"Habel","district":"ML","branchCodes":["1"],"branchTitles":["Fräserei"],"description":"","lat":51.2,"lng":-12.4,"listedOn":"2026-01-01","id":"c1","name":"Acme Fräsen"},
+      {"slug":"s","city":"Habel","district":"SP","branchCodes":["1"],"branchTitles":[],"description":"Werkzeug und Fraesen","lat":51.2,"lng":-12.4,"listedOn":"2026-01-01","id":"c2","name":"Gießerei Nord"},
+      {"slug":"s","city":"Altrup","district":"ML","branchCodes":["1","2"],"branchTitles":[],"description":"","lat":51.3,"lng":-12.4,"listedOn":"2026-01-01","id":"c3","name":"Werkzeugbau Müller"},
+      {"slug":"s","city":"Habel","district":"SP","branchCodes":[],"branchTitles":[],"description":"Drohnen","lat":51.2,"lng":-12.1,"listedOn":"2026-01-01","id":"c5","name":"Öhler Stahl"}
+    ],
+    "odd": [
+      {"slug":"s","city":"Habel","district":"ML","branchCodes":["25.62",true,1.5,null,7,"25.62"],"branchTitles":[],"description":"","lat":51.2,"lng":-12.4,"listedOn":"2026-01-01","id":"a","name":"Metallbau"},
+      {"slug":"s","city":"Habel","district":null,"branchCodes":[false,null],"branchTitles":[],"description":"","lat":51.2,"lng":-12.4,"listedOn":"2026-01-01","id":"b","name":"Metallbau"},
+      {"slug":"s","city":"Habel","district":"HTQ","branchCodes":["28.41"],"branchTitles":[],"description":"","lat":51.2,"lng":-12.4,"listedOn":"2026-01-01","id":"c","name":"Metallbau"},
+      {"slug":"s","city":"Habel","district":5,"branchCodes":[],"branchTitles":[],"description":"","lat":51.2,"lng":-12.4,"listedOn":"2026-01-01","id":"d","name":"Metallbau"}
+    ],
+    "ties": [
+      {"slug":"s","city":"Habel","district":"ML","branchCodes":["1"],"branchTitles":[],"description":"","lat":51.2,"lng":-12.4,"listedOn":"2026-01-01","id":"a","name":"～"},
+      {"slug":"s","city":"Habel","district":"ML","branchCodes":["1"],"branchTitles":[],"description":"","lat":51.2,"lng":-12.4,"listedOn":"2026-01-01","id":"b","name":"😀"},
+      {"slug":"s","city":"Habel","district":"ML","branchCodes":["1"],"branchTitles":[],"description":"","lat":51.2,"lng":-12.4,"listedOn":"2026-01-01","id":"c","name":"Bau"},
+      {"slug":"s","city":"Habel","district":"ML","branchCodes":["1"],"branchTitles":[],"description":"","lat":51.2,"lng":-12.4,"listedOn":"2026-01-01","id":"B","name":"Bau"},
+      {"slug":"s","city":"Habel","district":"ML","branchCodes":["1"],"branchTitles":[],"description":"","lat":51.2,"lng":-12.4,"listedOn":"2026-01-01","id":"10","name":"Bau"},
+      {"slug":"s","city":"Habel","district":"ML","branchCodes":["1"],"branchTitles":[],"description":"","lat":51.2,"lng":-12.4,"listedOn":"2026-01-01","id":"9","name":"Bau"},
+      {"slug":"s","city":"Habel","district":"ML","branchCodes":["1"],"branchTitles":[],"description":"","lat":51.2,"lng":-12.4,"listedOn":"2026-01-01","id":"d","name":"bau"},
+      {"slug":"s","city":"Habel","district":"ML","branchCodes":["1"],"branchTitles":[],"description":"","lat":51.2,"lng":-12.4,"listedOn":"2026-01-01","id":"e","name":"BAU"}
+    ],
+    "none": [],
+    "cut": [
+      {"slug":"s","city":"Habel","district":"ML","branchCodes":["1"],"branchTitles":["Fräsen"],"description":"","lat":51.2,"lng":-12.4,"listedOn":"2026-01-01","id":"a","name":"Fräsen Nord"},
+      {"slug":"s","city":"Habel","district":"ML","branchCodes":["1"],"branchTitles":[],"description":"","lat":51.2,"lng":-12.4,"listedOn":"2026-01-01","id":"b","name":"Zerspanung Süd"},
+      {"slug":"s","city":"Habel","district":"ML","branchCodes":["1"],"branchTitles":["Drehen"],"description":"","lat":51.2,"lng":-12.4,"listedOn":"2026-01-01","id":"c","name":"Drehteile"},
+      {"slug":"s","city":"Habel","district":"ML","branchCodes":["1"],"branchTitles":[],"description":"Zerspanung","lat":51.2,"lng":-12.4,"listedOn":"2026-01-01","id":"d","name":"Bau"},
+      {"slug":"s","city":"Habel","district":"ML","branchCodes":["1"],"branchTitles":["Zerspanung"],"description":"","lat":51.2,"lng":-12.4,"listedOn":"2026-01-01","id":"e","name":"Werk"},
+      {"slug":"s","city":"Habel","district":"ML","branchCodes":["1"],"branchTitles":[],"description":"","lat":51.2,"lng":-12.4,"listedOn":"2026-01-01","id":"f","name":"Gießerei"}
+    ]
+  },
+  "cases": [
+    {"id":"exact-before-description","input":{"query":"find-companies","rows":"four","request":"q=fraesen"},"expect":{"value":{"ids":["c1","c2"],"total":2,"facets":{"district":[{"value":"ML","count":1},{"value":"SP","count":1}],"branchCodes":[{"value":"1","count":2}]},"hits":[{"matchedIn":["name"]},{"matchedIn":["description"]}]}}},
+    {"id":"bare-vowel-finds-umlaut","input":{"query":"find-companies","rows":"four","request":"q=frasen"},"expect":{"value":{"ids":["c1","c2"],"total":2,"facets":{"district":[{"value":"ML","count":1},{"value":"SP","count":1}],"branchCodes":[{"value":"1","count":2}]},"hits":[{"matchedIn":["name"]},{"matchedIn":["description"]}]}}},
+    {"id":"umlaut-finds-both","input":{"query":"find-companies","rows":"four","request":"q=fräsen"},"expect":{"value":{"ids":["c1","c2"],"total":2,"facets":{"district":[{"value":"ML","count":1},{"value":"SP","count":1}],"branchCodes":[{"value":"1","count":2}]},"hits":[{"matchedIn":["name"]},{"matchedIn":["description"]}]}}},
+    {"id":"sharp-s","input":{"query":"find-companies","rows":"four","request":"q=giesserei"},"expect":{"value":{"ids":["c2"],"total":1,"facets":{"district":[{"value":"SP","count":1}],"branchCodes":[{"value":"1","count":1}]},"hits":[{"matchedIn":["name"]}]}}},
+    {"id":"prefix-of-three","input":{"query":"find-companies","rows":"four","request":"q=gie"},"expect":{"value":{"ids":["c2"],"total":1,"facets":{"district":[{"value":"SP","count":1}],"branchCodes":[{"value":"1","count":1}]},"hits":[{"matchedIn":["name"]}]}}},
+    {"id":"prefix-of-two-finds-nothing","input":{"query":"find-companies","rows":"four","request":"q=gi"},"expect":{"value":{"ids":[],"total":0,"facets":{"district":[],"branchCodes":[]},"hits":[]}}},
+    {"id":"typo-swap","input":{"query":"find-companies","rows":"four","request":"q=werkzueg"},"expect":{"value":{"ids":["c2"],"total":1,"facets":{"district":[{"value":"SP","count":1}],"branchCodes":[{"value":"1","count":1}]},"hits":[{"matchedIn":["description"]}]}}},
+    {"id":"typo-needs-five-letters","input":{"query":"find-companies","rows":"four","request":"q=dron"},"expect":{"value":{"ids":[],"total":0,"facets":{"district":[],"branchCodes":[]},"hits":[]}}},
+    {"id":"two-typos-need-nine-letters","input":{"query":"find-companies","rows":"four","request":"q=wrkzeugbua"},"expect":{"value":{"ids":["c3"],"total":1,"facets":{"district":[{"value":"ML","count":1}],"branchCodes":[{"value":"1","count":1},{"value":"2","count":1}]},"hits":[{"matchedIn":["name"]}]}}},
+    {"id":"two-typos-in-eight-letters","input":{"query":"find-companies","rows":"four","request":"q=wrkzueug"},"expect":{"value":{"ids":[],"total":0,"facets":{"district":[],"branchCodes":[]},"hits":[]}}},
+    {"id":"all-words-must-match","input":{"query":"find-companies","rows":"four","request":"q=werkzeug+mueller"},"expect":{"value":{"ids":["c3"],"total":1,"facets":{"district":[{"value":"ML","count":1}],"branchCodes":[{"value":"1","count":1},{"value":"2","count":1}]},"hits":[{"matchedIn":["name"]}]}}},
+    {"id":"one-word-misses","input":{"query":"find-companies","rows":"four","request":"q=werkzeug+xylophon"},"expect":{"value":{"ids":[],"total":0,"facets":{"district":[],"branchCodes":[]},"hits":[]}}},
+    {"id":"word-in-several-fields","input":{"query":"find-companies","rows":"four","request":"q=werkzeug"},"expect":{"value":{"ids":["c3","c2"],"total":2,"facets":{"district":[{"value":"ML","count":1},{"value":"SP","count":1}],"branchCodes":[{"value":"1","count":2},{"value":"2","count":1}]},"hits":[{"matchedIn":["name"]},{"matchedIn":["description"]}]}}},
+    {"id":"facet-ignores-its-own-filter","input":{"query":"find-companies","rows":"four","request":"q=fraesen&districts=ML"},"expect":{"value":{"ids":["c1"],"total":1,"facets":{"district":[{"value":"ML","count":1},{"value":"SP","count":1}],"branchCodes":[{"value":"1","count":1}]},"hits":[{"matchedIn":["name"]}]}}},
+    {"id":"facet-keeps-other-filters","input":{"query":"find-companies","rows":"four","request":"districts=ML&branch=2"},"expect":{"value":{"ids":["c3"],"total":1,"facets":{"district":[{"value":"ML","count":1}],"branchCodes":[{"value":"1","count":2},{"value":"2","count":1}]}}}},
+    {"id":"filter-without-hits-keeps-its-facet","input":{"query":"find-companies","rows":"four","request":"q=fraesen&districts=XX"},"expect":{"value":{"ids":[],"total":0,"facets":{"district":[{"value":"ML","count":1},{"value":"SP","count":1}],"branchCodes":[]},"hits":[]}}},
+    {"id":"blank-words-list-all","input":{"query":"find-companies","rows":"four","request":"q=%20%20"},"expect":{"value":{"ids":["c1","c2","c5","c3"],"total":4,"facets":{"district":[{"value":"ML","count":2},{"value":"SP","count":2}],"branchCodes":[{"value":"1","count":3},{"value":"2","count":1}]}}}},
+    {"id":"only-signs-find-nothing","input":{"query":"find-companies","rows":"four","request":"q=%2B%2B"},"expect":{"value":{"ids":[],"total":0,"facets":{"district":[],"branchCodes":[]}}}},
+    {"id":"distance-without-near","input":{"query":"find-companies","rows":"four","request":"sort=distance"},"expect":{"error":"INVALID_INPUT","errorCode":"INVALID_PARAMETER","query":"find-companies","parameter":"near"}},
+    {"id":"near-off-the-map","input":{"query":"find-companies","rows":"four","request":"near=91,7.6"},"expect":{"error":"INVALID_INPUT","errorCode":"INVALID_PARAMETER","query":"find-companies","parameter":"near"}},
+    {"id":"near-longitude-off-the-map","input":{"query":"find-companies","rows":"four","request":"near=51,181"},"expect":{"error":"INVALID_INPUT","errorCode":"INVALID_PARAMETER","query":"find-companies","parameter":"near"}},
+    {"id":"near-not-a-point","input":{"query":"find-companies","rows":"four","request":"near=51.2"},"expect":{"error":"INVALID_INPUT","errorCode":"INVALID_PARAMETER","query":"find-companies","parameter":"near"}},
+    {"id":"near-not-numbers","input":{"query":"find-companies","rows":"four","request":"near=a,b"},"expect":{"error":"INVALID_INPUT","errorCode":"INVALID_PARAMETER","query":"find-companies","parameter":"near"}},
+    {"id":"nearest-first","input":{"query":"find-companies","rows":"four","request":"sort=distance&near=51.3,-12.4"},"expect":{"value":{"ids":["c3","c1","c2","c5"],"total":4,"facets":{"district":[{"value":"ML","count":2},{"value":"SP","count":2}],"branchCodes":[{"value":"1","count":3},{"value":"2","count":1}]},"hits":[{"matchedIn":[],"distance":0},{"matchedIn":[],"distance":11119},{"matchedIn":[],"distance":11119},{"matchedIn":[],"distance":23656}]}}},
+    {"id":"facet-counts-strings-alone","input":{"query":"find-companies","rows":"odd","request":"q=metallbau"},"expect":{"value":{"ids":["a","b","c","d"],"total":4,"facets":{"district":[{"value":"HTQ","count":1},{"value":"ML","count":1}],"branchCodes":[{"value":"25.62","count":1},{"value":"28.41","count":1}]},"hits":[{"matchedIn":["name"]},{"matchedIn":["name"]},{"matchedIn":["name"]},{"matchedIn":["name"]}]}}},
+    {"id":"facet-counts-strings-alone-without-words","input":{"query":"find-companies","rows":"odd","request":""},"expect":{"value":{"ids":["a","b","c","d"],"total":4,"facets":{"district":[{"value":"HTQ","count":1},{"value":"ML","count":1}],"branchCodes":[{"value":"25.62","count":1},{"value":"28.41","count":1}]}}}},
+    {"id":"ties-in-byte-order","input":{"query":"find-companies","rows":"ties","request":"sort=name"},"expect":{"value":{"ids":["a","b","e","10","9","B","c","d"],"total":8,"facets":{"district":[{"value":"ML","count":8}],"branchCodes":[{"value":"1","count":8}]}}}},
+    {"id":"no-rows","input":{"query":"find-companies","rows":"none","request":"q=fraesen"},"expect":{"value":{"ids":[],"total":0,"facets":{"district":[],"branchCodes":[]},"hits":[]}}},
+    {"id":"unknown-parameter","input":{"query":"find-companies","rows":"four","request":"colour=red"},"expect":{"error":"INVALID_INPUT","errorCode":"UNKNOWN_PARAMETER","query":"find-companies","parameter":"colour"}},
+    {"id":"sort-not-in-the-enum","input":{"query":"find-companies","rows":"four","request":"sort=city"},"expect":{"error":"INVALID_INPUT","errorCode":"INVALID_PARAMETER","query":"find-companies","parameter":"sort"}},
+    {"id":"synonyms-of-a-cut-word","input":{"query":"find-companies-tuned","rows":"cut","request":"q=verfr%C3%A4sen"},"expect":{"value":{"ids":["a","b","e","d"],"total":4,"hits":[{"matchedIn":["name","branchTitles"]},{"matchedIn":["name"]},{"matchedIn":["branchTitles"]},{"matchedIn":["description"]}]}}},
+    {"id":"synonyms-of-the-whole-word","input":{"query":"find-companies-tuned","rows":"cut","request":"q=fr%C3%A4sen"},"expect":{"value":{"ids":["a","b","e","d"],"total":4,"hits":[{"matchedIn":["name","branchTitles"]},{"matchedIn":["name"]},{"matchedIn":["branchTitles"]},{"matchedIn":["description"]}]}}},
+    {"id":"synonyms-of-another-cut-word","input":{"query":"find-companies-tuned","rows":"cut","request":"q=bezerspanung"},"expect":{"value":{"ids":["a","b","c","e","d"],"total":5,"hits":[{"matchedIn":["name","branchTitles"]},{"matchedIn":["name"]},{"matchedIn":["branchTitles"]},{"matchedIn":["branchTitles"]},{"matchedIn":["description"]}]}}},
+    {"id":"cut-word-is-no-branch-word","input":{"query":"find-companies-tuned","rows":"cut","request":"q=vergie%C3%9Ferei"},"expect":{"value":{"ids":[],"total":0,"hits":[]}}}
+  ]
+}

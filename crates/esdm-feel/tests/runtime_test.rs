@@ -247,13 +247,13 @@ fn paths_quantifiers_and_null() {
         state => rt::truthy(&rt::eq(&rt::property(&rt::property(&rt::val(&state.customer), "address"), "city"), &rt::Value::from("Habel"))));
     case!("every t in tags satisfies t != \"\"",
         yes: st(|s| s.tags = vec!["a".into()]), no: st(|s| s.tags = vec!["a".into(), String::new()]),
-        state => rt::truthy(&rt::every(&rt::val(&state.tags), |_feel_t: &rt::Value| rt::truthy(&rt::ne(&rt::val(_feel_t), &rt::Value::from(""))))));
+        state => rt::truthy(&rt::every(&rt::val(&state.tags), |_feel_t: &rt::Value| rt::ne(&rt::val(_feel_t), &rt::Value::from("")))));
     case!("some l in lines satisfies l.quantity > 5",
         yes: st(|s| s.lines = json!([{"quantity": 1}, {"quantity": 6}])), no: st(|s| s.lines = json!([{"quantity": 5}])),
-        state => rt::truthy(&rt::some(&rt::val(&state.lines), |_feel_l: &rt::Value| rt::truthy(&rt::gt(&rt::property(&rt::val(_feel_l), "quantity"), &rt::Value::from(5_i64))))));
+        state => rt::truthy(&rt::some(&rt::val(&state.lines), |_feel_l: &rt::Value| rt::gt(&rt::property(&rt::val(_feel_l), "quantity"), &rt::Value::from(5_i64)))));
     case!("some t in tags satisfies every t in tags satisfies t = \"rush\"",
         yes: st(|s| s.tags = vec!["rush".into()]), no: st(|s| s.tags = vec!["rush".into(), "late".into()]),
-        state => rt::truthy(&rt::some(&rt::val(&state.tags), |_feel_t: &rt::Value| rt::truthy(&rt::every(&rt::val(&state.tags), |_feel_t: &rt::Value| rt::truthy(&rt::eq(&rt::val(_feel_t), &rt::Value::from("rush"))))))));
+        state => rt::truthy(&rt::some(&rt::val(&state.tags), |_feel_t: &rt::Value| rt::every(&rt::val(&state.tags), |_feel_t: &rt::Value| rt::eq(&rt::val(_feel_t), &rt::Value::from("rush"))))));
     case!("cancelledAt = null", yes: base(), no: st(|s| s.cancelled_at = Some("2026-01-01T00:00:00Z".into())),
         state => rt::truthy(&rt::eq(&rt::val(&state.cancelled_at), &rt::Value::Null)));
     case!("cancelledAt != null", yes: st(|s| s.cancelled_at = Some("2026-01-01T00:00:00Z".into())), no: base(),

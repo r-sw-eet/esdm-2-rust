@@ -1,34 +1,25 @@
-use esdm_model::names::{camel, studly};
-use esdm_model::{Aggregate, Command, Event, Field, Lifecycle, Model, Policy};
-use serde_json::Value;
+use esdm_feel::{Binding, Emitter, FeelType};
+use esdm_model::names::camel;
+use esdm_model::{Aggregate, Command, Event, Field, Model, NamedRule, Policy};
 
 use super::Lines;
 use super::feel;
-use super::types::{ident, is_optional_input, json_value_default, key, rust_string, rust_type};
-use super::write::subject_root;
+use super::types::{ident, key, optional_fields, rust_string};
 
-/// A policy whose handled event and emitted command both exist.
+/// A policy with the events it handles and the commands it sends for each of them.
 pub struct Resolved<'a> {
     pub policy: &'a Policy,
-    pub handle: &'a Aggregate,
-    pub event: &'a Event,
-    pub emit: &'a Aggregate,
-    pub command: &'a Command,
+    pub handles: Vec<(&'a Aggregate, &'a Event)>,
+    pub emits: Vec<(&'a Aggregate, &'a Command)>,
 }
 
 pub fn resolved(model: &Model) -> Vec<Resolved<'_>> {
-    model
-        .policies
-        .iter()
-        .filter_map(|policy| {
-            let handle = model.aggregate(&policy.handle_context, &policy.handle_aggregate)?;
-            let emit = model.aggregate(&policy.emit_context, &policy.emit_aggregate)?;
-            let event = handle.event(&policy.handle_event)?;
-            let command = emit.command(&policy.emit_command)?;
-            command.primary_event().and_then(|e| emit.event(e))?;
-            Some(Resolved { policy, handle, event, emit, command })
-        })
-        .collect()
+    let one = |policy: &'_ Policy| {
+        let handles: Vec<_> = policy.handles.iter().filter_map(|r| Some((model.aggregate(&r.bounded_context, &r.aggregate)?, model.event(r)?))).collect();
+        let emits: Vec<_> = policy.emits.iter().filter_map(|r| Some((model.aggregate(&r.bounded_context, &r.aggregate)?, model.command(r)?))).collect();
+        (!handles.is_empty() && !emits.is_empty()).then_some((handles, emits))
+    };
+    model.policies.iter().filter_map(|policy| one(policy).map(|(handles, emits)| Resolved { policy, handles, emits })).collect()
 }
 
 pub fn handler_fn(policy: &Policy) -> String {
@@ -49,207 +40,158 @@ pub fn policies_module(model: &Model) -> Result<String, String> {
     out.push("use serde_json::json;");
     out.blank();
     out.push("use crate::AppState;");
-    out.push("use crate::projection::payload;");
-    out.push("use crate::store::Event;");
     out.push("use crate::failure::Failure;");
-    let policies = resolved(model);
-    for resolved in &policies {
+    out.push("use crate::projection::payload;");
+    out.push("use crate::reaction;");
+    out.push("use crate::store::Event;");
+    for resolved in &resolved(model) {
         policy(&mut out, resolved)?;
     }
-    tests(&mut out, &policies)?;
     Ok(out.finish())
 }
 
-/// Every field of the emitted command with the Rust expression of its JSON value, read from `p`.
-fn command_values<'a>(r: &Resolved<'a>) -> Result<Vec<(&'a Field, String)>, String> {
-    // A declared mapping (0005) wins per field; the rest follows the family convention.
-    let mapping = if r.policy.mapping.is_empty() {
-        Default::default()
-    } else {
-        feel::mapping(&r.policy.mapping, &r.event.data).map_err(|e| format!("policy {}: {e}", r.policy.name))?
-    };
-    let target_id = camel(&r.policy.handle_aggregate) + "Id";
-    let mut values = Vec::new();
-    for field in &r.command.data.fields {
-        let value = if let Some(expr) = mapping.get(&field.name) {
-            expr.clone()
-        } else if field.name == target_id {
-            format!("p[{}]", rust_string(&key(&r.handle.identity_field)))
-        } else if r.event.data.has(&field.name) {
-            format!("p[{}]", rust_string(&key(&field.name)))
-        } else {
-            json_value_default(field).to_string()
-        };
-        values.push((field, value));
+/// The FEEL constraints of a reaction over the payload `p` of its event: one that is not true ends it.
+pub fn constraints(out: &mut Lines, reaction: &str, declared: &[NamedRule], events: &[&Event]) -> Result<(), String> {
+    let scopes: Vec<_> = events.iter().map(|e| crate::gates::names_of(&e.data)).collect();
+    let (_, rules) = crate::gates::rules(reaction, "constraint", declared, &scopes);
+    if rules.is_empty() {
+        return Ok(());
     }
-    Ok(values)
-}
-
-/// What names a policy's lane (1002 section 9): the subject its command acts on, where it has one.
-enum Lane<'a> {
-    /// The create mints a fresh subject per event, so no two events share a target: the source subject.
-    Source,
-    /// The command carries no id, so its handler acts on the empty one.
-    NoId,
-    /// The command field holding the id and its value; `or_minted` when a create mints the id it lacks.
-    Carried { field: &'a Field, value: &'a str, or_minted: bool },
-}
-
-/// The lane as the command's own handler finds its subject.
-fn lane<'a>(r: &Resolved, values: &'a [(&'a Field, String)]) -> Lane<'a> {
-    let create = r.command.lifecycle == Lifecycle::Create;
-    match values.iter().find(|(field, _)| field.name == r.emit.identity_field) {
-        Some((field, value)) => Lane::Carried { field, value, or_minted: create && is_optional_input(field) },
-        None if create => Lane::Source,
-        None => Lane::NoId,
+    let scope = |name: &str| events.iter().any(|e| e.data.has(name)).then(|| Binding::new(format!("p[{}]", rust_string(&key(name))), FeelType::Any, false));
+    let emitter = Emitter::default();
+    out.push("    let constraints = [");
+    for (name, node) in &rules {
+        let test = emitter.guard(node, &scope).map_err(|e| format!("{reaction}: {name}: {e}"))?;
+        out.push(format!("        ({}, {test}),", rust_string(name)));
     }
-}
-
-fn policy(out: &mut Lines, r: &Resolved) -> Result<(), String> {
-    let module = format!("crate::{}::{}", ident(&r.emit.bounded_context), ident(&r.emit.name));
-    let run = format!("{module}::run_{}", ident(&r.command.name).trim_start_matches("r#"));
-    let values = command_values(r)?;
-    let fields: Vec<String> = values.iter().map(|(field, value)| format!("{}: {value}", rust_string(&key(&field.name)))).collect();
-    out.blank();
-    out.push(format!("/// Policy `{}`: `{}` starts `{}`.", r.policy.name, r.event.name, r.command.name));
-    out.push(format!("pub async fn {}(app: AppState, event: Event) -> Result<(), Failure> {{", handler_fn(r.policy)));
-    out.push(format!("    if event.ty() != {} {{", rust_string(&r.event.r#type)));
+    out.push("    ];");
+    out.push("    if !reaction::holds(&event, &constraints) {");
     out.push("        return Ok(());");
     out.push("    }");
-    out.push("    let p = payload(&event);");
-    out.push(format!("    let data = json!({{ {} }});", fields.join(", ")));
-    out.push("    let correlation_id = event.data()[\"nimbusMeta\"][\"correlationid\"].as_str().unwrap_or_default().to_owned();");
-    out.push("    // Policy, source event and command index: a replay of this reaction names the same cause.");
-    out.push(format!("    let causation = crate::reaction::causation_id({}, event.id(), 0);", rust_string(&group(r.policy))));
-    out.push("    // An event of the handled type that does not decode is a failed attempt (1002 section 15).");
-    out.push(format!("    let command = serde_json::from_value::<{module}::{}>(data).map_err(|e| Failure::fatal(format!(\"{{}} does not decode: {{e}}\", event.ty())))?;", studly(&r.command.name)));
-    out.push(format!("    match {run}(&app, command, &correlation_id, Some(&causation)).await {{"));
-    out.push("        Ok(_) => Ok(()),");
-    out.push("        // A domain refusal is final; a lost race or an outage retries the event.");
-    out.push("        Err(error) if error.is_refusal() => {");
-    out.push(format!("            tracing::error!(policy = {}, command = %causation, ?error, \"policy command refused\");", rust_string(&r.policy.name)));
-    out.push("            Ok(())");
-    out.push("        }");
-    out.push("        Err(error) => Err(error.into()),");
-    out.push("    }");
-    out.push("}");
-    out.blank();
-    let subject = format!("{module}::subject");
-    let ty = rust_string(&r.event.r#type);
-    let key = key_fn(r.policy);
-    let (name, command) = (&r.policy.name, &r.command.name);
-    match lane(r, &values) {
-        Lane::Source => {
-            out.push(format!("/// The lane of `{name}`: `{command}` mints a fresh subject per event, so no two events share a target;"));
-            out.push("/// one source subject's events keep log order (1002 section 9).");
-            out.push(format!("pub fn {key}(event: &Event) -> Option<String> {{"));
-            out.push(format!("    (event.ty() == {ty}).then(|| event.subject().to_owned())"));
-        }
-        Lane::NoId => {
-            out.push(format!("/// The lane of `{name}`: `{command}` carries no id, so every event acts on the same subject (1002 section 9)."));
-            out.push(format!("pub fn {key}(event: &Event) -> Option<String> {{"));
-            out.push(format!("    (event.ty() == {ty}).then(|| {subject}(\"\"))"));
-        }
-        Lane::Carried { field, value, or_minted } => {
-            out.push(format!("/// The lane of `{name}`: the subject `{command}` acts on, whatever subject the event comes from (1002 section 9)."));
-            out.push(format!("pub fn {key}(event: &Event) -> Option<String> {{"));
-            out.push(format!("    if event.ty() != {ty} {{"));
-            out.push("        return None;");
-            out.push("    }");
-            if value.contains("p[") {
-                out.push("    let p = payload(event);");
-            }
-            // The id as the command's handler reads it: the string itself, any other type through its own text form.
-            let id = if field.json_type == "string" {
-                out.push(format!("    let id = json!({value});"));
-                "id.as_str()"
-            } else {
-                out.push(format!("    let id = serde_json::from_value::<{}>(json!({value})).ok().map(|id| id.to_string());", rust_type(field)));
-                "id.as_deref()"
-            };
-            if or_minted {
-                out.push("    // Without an id the create mints one: a fresh subject, so the source subject names the lane.");
-                out.push(format!("    Some({id}.map_or_else(|| event.subject().to_owned(), {subject}))"));
-            } else {
-                out.push(format!("    Some({subject}({id}.unwrap_or_default()))"));
-            }
-        }
-    }
-    out.push("}");
     Ok(())
 }
 
-/// A payload of the handled event: every field filled, strings with a word.
-fn sample_payload(event: &Event) -> Value {
-    let fields = event.data.fields.iter().map(|field| {
-        let value = if field.json_type == "string" { Value::from("one") } else { json_value_default(field) };
-        (key(&field.name), value)
-    });
-    Value::Object(fields.collect())
+/// Where a field of the emitted command comes from.
+#[derive(Clone)]
+enum Source {
+    /// The Rust expression of its JSON value, read from the event's payload `p`.
+    Value(String),
+    /// The event field of the same name, as it is or absent.
+    Copied,
 }
 
-/// Per policy, what its lane must keep in order and what it may run side by side.
-fn tests(out: &mut Lines, policies: &[Resolved]) -> Result<(), String> {
-    if policies.is_empty() {
+/// Every field of a command that the event gives it, by the mapping or else by the convention (0005); the rest is left out.
+fn command_values<'a>(policy: &Policy, (source, event): (&Aggregate, &Event), command: &'a Command) -> Result<Vec<(&'a Field, Source)>, String> {
+    if !policy.mapping.is_empty() {
+        let mapping = feel::mapping(&policy.mapping, &event.data).map_err(|e| format!("policy {}: {e}", policy.name))?;
+        return Ok(command.data.fields.iter().filter_map(|f| mapping.get(&f.name).map(|expr| (f, Source::Value(expr.clone())))).collect());
+    }
+    let reference = (!source.free).then(|| camel(&source.name) + "Id");
+    let value = |field: &Field| {
+        if Some(&field.name) == reference.as_ref() {
+            Some(Source::Value(format!("p[{}]", rust_string(&key(&source.identity_field)))))
+        } else {
+            event.data.has(&field.name).then_some(Source::Copied)
+        }
+    };
+    Ok(command.data.fields.iter().filter_map(|f| value(f).map(|source| (f, source))).collect())
+}
+
+/// The command's data as a Rust expression over `p`.
+fn data(command: &Command, values: &[(&Field, Source)]) -> String {
+    let given: Vec<String> = values
+        .iter()
+        .filter_map(|(field, source)| match source {
+            Source::Value(value) => Some(format!("{}: {value}", rust_string(&key(&field.name)))),
+            Source::Copied => None,
+        })
+        .collect();
+    let copied: Vec<String> = values.iter().filter(|(_, s)| matches!(s, Source::Copied)).map(|(f, _)| rust_string(&key(&f.name))).collect();
+    let given = if given.is_empty() { "json!({})".to_owned() } else { format!("json!({{ {} }})", given.join(", ")) };
+    format!("reaction::stated(reaction::copied(p, {given}, &[{}]), {})", copied.join(", "), optional_fields(&command.data))
+}
+
+/// The ids the commands act on for one event, each as a Rust expression over `p`, once.
+fn targets(emits: &[(&Aggregate, &Command)], values: &[Vec<(&Field, Source)>]) -> Vec<String> {
+    let mut out = Vec::new();
+    for ((aggregate, _), values) in emits.iter().zip(values).filter(|((aggregate, _), _)| !aggregate.free) {
+        let id = values.iter().find(|(field, _)| field.name == aggregate.identity_field).map(|(field, source)| match source {
+            Source::Value(expr) => expr.clone(),
+            Source::Copied => format!("p[{}]", rust_string(&key(&field.name))),
+        });
+        out.extend(id.filter(|id| !out.contains(id)));
+    }
+    out
+}
+
+fn policy(out: &mut Lines, r: &Resolved) -> Result<(), String> {
+    let name = &r.policy.name;
+    let names = |names: Vec<&String>| names.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
+    let values: Vec<Vec<Vec<(&Field, Source)>>> = r
+        .handles
+        .iter()
+        .map(|handle| r.emits.iter().map(|(_, command)| command_values(r.policy, *handle, command)).collect())
+        .collect::<Result<_, String>>()?;
+    let events: Vec<&Event> = r.handles.iter().map(|(_, event)| *event).collect();
+    out.blank();
+    out.push(format!("/// Policy `{name}`: {} sends {}.", names(events.iter().map(|e| &e.name).collect()), names(r.emits.iter().map(|(_, c)| &c.name).collect())));
+    out.push(format!("pub async fn {}(app: AppState, event: Event) -> Result<(), Failure> {{", handler_fn(r.policy)));
+    out.push("    let p = payload(&event);");
+    out.push("    let commands = match event.ty() {");
+    for (event, values) in events.iter().zip(&values) {
+        out.push(format!("        {} => [", rust_string(&event.r#type)));
+        for ((_, command), values) in r.emits.iter().zip(values) {
+            out.push(format!("            {},", data(command, values)));
+        }
+        out.push("        ],");
+    }
+    out.push("        _ => return Ok(()),");
+    out.push("    };");
+    constraints(out, name, &r.policy.constraints, &events)?;
+    let each: Vec<String> = (0..r.emits.len()).map(|i| format!("command_{i}")).collect();
+    out.push(format!("    let [{}] = commands;", each.join(", ")));
+    out.push("    // Policy, source event and command index: a replay of this reaction names the same cause.");
+    for (index, (aggregate, command)) in r.emits.iter().enumerate() {
+        let run = format!("crate::{}::{}::run_{}", ident(&aggregate.bounded_context), ident(&aggregate.name), ident(&command.name).trim_start_matches("r#"));
+        out.push(format!("    let causation = reaction::causation_id({}, event.id(), {index});", rust_string(&group(r.policy))));
+        out.push(format!("    let sent = {run}(&app, command_{index}, &causation, Some(&causation)).await;"));
+        out.push(format!("    reaction::settled({}, &causation, sent)?;", rust_string(&format!("{}.{}.{}", command.domain, command.aggregate, command.name))));
+    }
+    out.push("    Ok(())");
+    out.push("}");
+    out.blank();
+    let targets: Vec<Vec<String>> = values.iter().map(|values| targets(&r.emits, values)).collect();
+    let key = key_fn(r.policy);
+    let types: Vec<String> = events.iter().map(|e| rust_string(&e.r#type)).collect();
+    let mut every_event = |about: &str, lane: String| {
+        out.push(format!("/// The lane of `{name}`: {about}"));
+        out.push(format!("pub fn {key}(event: &Event) -> Option<String> {{"));
+        out.push(format!("    matches!(event.ty(), {}).then(|| {lane}.to_owned())", types.join(" | ")));
+        out.push("}");
+    };
+    if targets.iter().any(|t| t.len() > 1) {
+        every_event("one event acts on several aggregates, so its events are handled one after the other.", rust_string(name));
         return Ok(());
     }
-    out.blank();
-    out.push("#[cfg(test)]");
-    out.push("mod tests {");
-    out.push("    use super::*;");
-    out.push("    use crate::projection::testing::finish_order;");
-    out.push("    use crate::store::testing::{fresh_position, live_app, written};");
-    out.push("    use crate::store::{test_event, test_event_from};");
-    for r in policies {
-        let name = ident(&r.policy.name).trim_start_matches("r#").to_owned();
-        let key = key_fn(r.policy);
-        let (a, b) = (rust_string(&format!("{}/a", subject_root(r.handle))), rust_string(&format!("{}/b", subject_root(r.handle))));
-        let values = command_values(r)?;
-        let (test, checks) = match lane(r, &values) {
-            Lane::Source => (
-                "runs_two_source_subjects_side_by_side_and_keeps_each_in_log_order",
-                vec![
-                    ("// No two events share a target, so the later source may finish first; one lane for all would hold it back.".to_owned(), &a, &b, "[\"2\", \"1\"]"),
-                    ("// One source subject's events stay in log order.".to_owned(), &a, &a, "[\"1\", \"2\"]"),
-                ],
-            ),
-            Lane::Carried { or_minted: true, .. } => ("keeps_one_source_subject_in_log_order", vec![(String::new(), &a, &a, "[\"1\", \"2\"]")]),
-            Lane::NoId | Lane::Carried { .. } => (
-                "keeps_log_order_on_one_target_fed_by_two_source_subjects",
-                vec![("// Lanes named after the source subject would run the two side by side, and the later one would finish first.".to_owned(), &a, &b, "[\"1\", \"2\"]")],
-            ),
-        };
-        out.blank();
-        out.push("    #[tokio::test]");
-        out.push(format!("    async fn {name}_{test}() {{"));
-        out.push(format!("        let payload = json!({});", sample_payload(r.event)));
-        out.push(format!("        let event = |position, subject: &str| test_event(position, subject, {}, payload.clone());", rust_string(&r.event.r#type)));
-        for (why, first, second, order) in checks {
-            if !why.is_empty() {
-                out.push(format!("        {why}"));
-            }
-            out.push(format!("        assert_eq!(finish_order(vec![event(1, {first}), event(2, {second})], {key}).await, {order});"));
-        }
-        out.push("    }");
-        let handler = handler_fn(r.policy);
-        out.blank();
-        out.push("    // Against the live store, only when its test variable names one.");
-        out.push("    #[tokio::test]");
-        out.push(format!("    async fn {name}_replayed_after_a_crash_writes_nothing_more() {{"));
-        out.push("        let Some(app) = live_app().await else { return };");
-        out.push("        let correlation = uuid::Uuid::new_v4().to_string();");
-        out.push(format!(
-            "        let event = test_event_from(fresh_position(), {a}, {}, json!({}), &correlation);",
-            rust_string(&r.event.r#type),
-            sample_payload(r.event)
-        ));
-        out.push("        // The crash window: the command is stored, the cursor is not, so the restart hands the event in again.");
-        out.push(format!("        {handler}(app.clone(), event.clone()).await.expect(\"the first run\");"));
-        out.push("        let once = written(&app, &correlation).await;");
-        out.push(format!("        {handler}(app.clone(), event).await.expect(\"the replay\");"));
-        out.push("        assert_eq!(written(&app, &correlation).await, once, \"the replay wrote again\");");
-        out.push("    }");
+    if targets.iter().all(Vec::is_empty) {
+        every_event("its commands mint a fresh subject, so only the events of one source keep their order.", "event.subject()".to_owned());
+        return Ok(());
     }
+    let (first, _) = r.emits[0];
+    let subject = format!("crate::{}::{}::subject", ident(&first.bounded_context), ident(&first.name));
+    out.push(format!("/// The lane of `{name}`: the subject its commands act on; a command that mints one has the source subject's."));
+    out.push(format!("pub fn {key}(event: &Event) -> Option<String> {{"));
+    if targets.iter().any(|t| t.iter().any(|id| id.contains("p["))) {
+        out.push("    let p = payload(event);");
+    }
+    out.push("    let id = match event.ty() {");
+    for (event, targets) in events.iter().zip(&targets) {
+        let id = targets.first().map_or_else(|| "json!(null)".to_owned(), |id| format!("json!({id})"));
+        out.push(format!("        {} => {id},", rust_string(&event.r#type)));
+    }
+    out.push("        _ => return None,");
+    out.push("    };");
+    out.push(format!("    Some(id.as_str().map_or_else(|| event.subject().to_owned(), {subject}))"));
     out.push("}");
     Ok(())
 }

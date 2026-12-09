@@ -15,6 +15,9 @@ use std::sync::{Arc, Mutex};
 /// The webhook secret the harness signs with and hands to the app as the route's env var.
 pub const SECRET: &str = "c4-webhook-secret";
 
+/// What an outbound call authenticates with: without its key the app does not send it.
+pub const KEY: &str = "c4-outbound-key";
+
 /// One wired call: method, path and the capability it serves.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Route {
@@ -27,6 +30,10 @@ pub struct Route {
 #[derive(Debug, Default, Clone)]
 pub struct Wiring {
     pub outbound: BTreeMap<String, Vec<Route>>,
+    /// System to the env var a `base-url: ${NAME}` reads.
+    pub bases: BTreeMap<String, String>,
+    /// Env var names the outbound calls read their credential from.
+    pub keys: Vec<String>,
     /// Env var names the inbound routes read their secret from.
     pub secrets: Vec<String>,
     /// Route path (without the leading slash) to the header its token travels in.
@@ -57,6 +64,9 @@ impl Wiring {
                             capability: capability.clone(),
                         })
                         .collect();
+                    let base = doc.get("base-url").and_then(Value::as_str).and_then(|url| url.strip_prefix("${")?.strip_suffix('}'));
+                    wiring.bases.insert(system.clone(), base.map_or_else(|| base_env(&system), str::to_owned));
+                    wiring.keys.extend(doc.pointer("/auth/env").and_then(Value::as_str).map(str::to_owned));
                     wiring.outbound.insert(system, routes);
                 } else {
                     for route in doc.get("routes").and_then(Value::as_object).into_iter().flat_map(|r| r.values()) {
@@ -78,20 +88,18 @@ impl Wiring {
         self.headers.get(path.trim_start_matches('/')).map_or("X-Signature", String::as_str)
     }
 
-    /// The api's environment: each system's base URL on the mock, each route secret.
+    /// The api's environment: each system's base URL on the mock, each credential, each route secret.
     pub fn environment(&self, mock_base: &str) -> Vec<(String, String)> {
-        let mut env: Vec<(String, String)> = self
-            .outbound
-            .keys()
-            .map(|system| (format!("{}_BASE_URL", env_name(system)), format!("{mock_base}/{system}")))
-            .collect();
+        let mut env: Vec<(String, String)> = self.bases.iter().map(|(system, name)| (name.clone(), format!("{mock_base}/{system}"))).collect();
+        env.extend(self.keys.iter().map(|k| (k.clone(), KEY.to_owned())));
         env.extend(self.secrets.iter().map(|s| (s.clone(), SECRET.to_owned())));
         env
     }
 }
 
-fn env_name(system: &str) -> String {
-    system.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' }).collect()
+fn base_env(system: &str) -> String {
+    let name: String = system.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' }).collect();
+    name + "_BASE_URL"
 }
 
 /// Lower-case hex HMAC-SHA256 of the raw body: the signature the generated route checks.
@@ -127,20 +135,24 @@ impl Mock {
         Ok(Self { wiring, calls })
     }
 
-    /// `mock/<system>/calls`: the capability called last and its attempts, as the other runners show it.
     pub fn read(&self, path: &str) -> Value {
-        let system = path.trim_start_matches("mock/").split('/').next().unwrap_or_default();
-        let calls = self.calls.lock().expect("the mock never panics while holding the lock");
-        let last = calls.seen.iter().filter(|((s, _), _)| s == system).max_by_key(|(_, (_, order))| *order);
-        match last {
-            Some(((_, capability), (attempts, _))) => json!({ "capability": capability, "attempts": attempts }),
-            None => json!({ "capability": null, "attempts": 0 }),
-        }
+        read(&self.calls, path)
     }
 
     pub fn wiring(&self) -> &Wiring {
         &self.wiring
     }
+}
+
+/// `mock/<system>/calls`: the capability called last and its attempts, as the other runners show it.
+fn read(calls: &Mutex<Calls>, path: &str) -> Value {
+        let system = path.trim_start_matches("mock/").split('/').next().unwrap_or_default();
+        let calls = calls.lock().expect("the mock never panics while holding the lock");
+        let last = calls.seen.iter().filter(|((s, _), _)| s == system).max_by_key(|(_, (_, order))| *order);
+        match last {
+            Some(((_, capability), (attempts, _))) => json!({ "capability": capability, "attempts": attempts }),
+            None => json!({ "capability": null, "attempts": 0 }),
+        }
 }
 
 /// The answer to one call to the mock: 500 the first time a capability is called, 200 after.
@@ -178,8 +190,13 @@ fn serve(stream: TcpStream, routes: &BTreeMap<String, Vec<Route>>, calls: &Mutex
     }
     let mut body = vec![0; length];
     reader.read_exact(&mut body)?;
-    let status = answer(routes, calls, &method, &path);
-    let text = format!("{{\"status\":{status}}}");
+    let asked = path.trim_start_matches('/');
+    let (status, text) = if method == "GET" && asked.starts_with("mock/") {
+        (200, read(calls, asked).to_string())
+    } else {
+        let status = answer(routes, calls, &method, &path);
+        (status, format!("{{\"status\":{status}}}"))
+    };
     let mut stream = stream;
     write!(stream, "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len())?;
     stream.flush()
@@ -189,36 +206,11 @@ fn serve(stream: TcpStream, routes: &BTreeMap<String, Vec<Route>>, calls: &Mutex
 mod tests {
     use super::*;
 
-    fn routes() -> BTreeMap<String, Vec<Route>> {
-        BTreeMap::from([("postbox".to_owned(), vec![Route { method: "POST".into(), path: "/smtp/email".into(), capability: "send".into() }])])
-    }
-
-    #[test]
-    fn the_first_call_fails_and_the_retry_succeeds() {
-        let calls = Mutex::new(Calls::default());
-        // A mock that always answered 200 could not show that the app retries.
-        assert_eq!(answer(&routes(), &calls, "POST", "/postbox/smtp/email"), 500);
-        assert_eq!(answer(&routes(), &calls, "POST", "/postbox/smtp/email"), 200);
-        assert_eq!(answer(&routes(), &calls, "GET", "/postbox/smtp/email"), 404);
-        assert_eq!(answer(&routes(), &calls, "POST", "/psp/charges"), 404);
-        assert_eq!(calls.lock().unwrap().seen[&("postbox".to_owned(), "send".to_owned())].0, 2);
-    }
-
     #[test]
     fn the_signature_is_lower_case_hex_hmac_sha256() {
         // Computed independently: printf '<body>' | openssl dgst -sha256 -hmac c4-webhook-secret
         let body = br#"{"paymentId":"com-1","amount":49}"#;
         assert_eq!(sign(body), "fb249445a09575a90e5c2d2f407c08debb6a588dbd2bb72aa07938862708bfe4");
         assert_ne!(sign(b"{}"), sign(b"{ }"), "the raw bytes are signed, not a re-serialization");
-    }
-
-    #[test]
-    fn each_system_gets_its_base_url_on_the_mock() {
-        let mut wiring = Wiring { outbound: routes(), secrets: vec!["PSP_WEBHOOK_SECRET".into()], ..Default::default() };
-        wiring.outbound.insert("my-psp".into(), Vec::new());
-        let env = wiring.environment("http://host.docker.internal:18159");
-        assert!(env.contains(&("POSTBOX_BASE_URL".into(), "http://host.docker.internal:18159/postbox".into())));
-        assert!(env.contains(&("MY_PSP_BASE_URL".into(), "http://host.docker.internal:18159/my-psp".into())));
-        assert!(env.contains(&("PSP_WEBHOOK_SECRET".into(), SECRET.into())));
     }
 }

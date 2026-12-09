@@ -177,45 +177,77 @@ pub fn equal(l: &Value, r: &Value) -> bool {
     }
 }
 
+/// Null equals null and nothing else; between two types the answer is null.
 pub fn eq(l: &Value, r: &Value) -> Value {
+    let kind = std::mem::discriminant::<Value>;
+    if l.is_null() || r.is_null() {
+        return Value::Bool(l.is_null() && r.is_null());
+    }
+    if kind(l) != kind(r) {
+        return Value::Null;
+    }
     Value::Bool(equal(l, r))
 }
 
 pub fn ne(l: &Value, r: &Value) -> Value {
-    Value::Bool(!equal(l, r))
+    not(eq(l, r))
 }
 
-/// Numbers by value, strings lexically (ISO dates and timestamps order chronologically that way).
-fn order(l: &Value, r: &Value) -> Option<Ordering> {
-    match (l, r) {
-        (Value::Number(_), Value::Number(_)) => number(l)?.partial_cmp(&number(r)?),
+/// Numbers by value, texts by code point (ISO dates and timestamps order chronologically that way); nothing else has an order.
+fn ordered(l: &Value, r: &Value, test: impl FnOnce(Ordering) -> bool) -> Value {
+    let order = match (l, r) {
+        (Value::Number(_), Value::Number(_)) => number(l).zip(number(r)).and_then(|(a, b)| a.partial_cmp(&b)),
         (Value::String(a), Value::String(b)) => Some(a.cmp(b)),
-        (Value::Bool(a), Value::Bool(b)) => Some(a.cmp(b)),
         _ => None,
-    }
+    };
+    order.map_or(Value::Null, |o| Value::Bool(test(o)))
 }
 
-/// An incomparable pair answers false in both directions, as in every sibling target.
 pub fn lt(l: &Value, r: &Value) -> Value {
-    Value::Bool(order(l, r) == Some(Ordering::Less))
+    ordered(l, r, Ordering::is_lt)
 }
 
 pub fn le(l: &Value, r: &Value) -> Value {
-    Value::Bool(matches!(
-        order(l, r),
-        Some(Ordering::Less | Ordering::Equal)
-    ))
+    ordered(l, r, Ordering::is_le)
 }
 
 pub fn gt(l: &Value, r: &Value) -> Value {
-    Value::Bool(order(l, r) == Some(Ordering::Greater))
+    ordered(l, r, Ordering::is_gt)
 }
 
 pub fn ge(l: &Value, r: &Value) -> Value {
-    Value::Bool(matches!(
-        order(l, r),
-        Some(Ordering::Greater | Ordering::Equal)
-    ))
+    ordered(l, r, Ordering::is_ge)
+}
+
+/// Two texts of which one is declared as a date or a date-time, as instants; a date is its midnight in UTC.
+fn instants(l: &Value, r: &Value) -> Option<(Value, Value)> {
+    let at = |v: &Value| v.as_str().and_then(moment).map(|(ms, _)| Value::from(ms));
+    at(l).zip(at(r))
+}
+
+/// A text that is no date equals the same text only, and has no order.
+pub fn eq_time(l: &Value, r: &Value) -> Value {
+    instants(l, r).map_or_else(|| eq(l, r), |(a, b)| eq(&a, &b))
+}
+
+pub fn ne_time(l: &Value, r: &Value) -> Value {
+    not(eq_time(l, r))
+}
+
+pub fn lt_time(l: &Value, r: &Value) -> Value {
+    instants(l, r).map_or(Value::Null, |(a, b)| lt(&a, &b))
+}
+
+pub fn le_time(l: &Value, r: &Value) -> Value {
+    instants(l, r).map_or(Value::Null, |(a, b)| le(&a, &b))
+}
+
+pub fn gt_time(l: &Value, r: &Value) -> Value {
+    instants(l, r).map_or(Value::Null, |(a, b)| gt(&a, &b))
+}
+
+pub fn ge_time(l: &Value, r: &Value) -> Value {
+    instants(l, r).map_or(Value::Null, |(a, b)| ge(&a, &b))
 }
 
 fn arithmetic(l: &Value, r: &Value, f: impl FnOnce(f64, f64) -> f64) -> Value {
@@ -250,8 +282,13 @@ pub fn neg(v: &Value) -> Value {
     number(v).map_or(Value::Null, |x| num(-x))
 }
 
+/// `x in [p, q]`: true or false, never null; a null matches a null item only.
 pub fn is_in(v: &Value, list: &[Value]) -> Value {
-    Value::Bool(list.iter().any(|item| equal(v, item)))
+    Value::Bool(list.iter().any(|item| truthy(&eq(v, item))))
+}
+
+pub fn is_in_time(v: &Value, list: &[Value]) -> Value {
+    Value::Bool(list.iter().any(|item| truthy(&eq_time(v, item))))
 }
 
 /// `a.b` on an object-typed field.
@@ -259,16 +296,17 @@ pub fn property(v: &Value, name: &str) -> Value {
     v.get(name).cloned().unwrap_or(Value::Null)
 }
 
-pub fn every(collection: &Value, predicate: impl Fn(&Value) -> bool) -> Value {
+/// True when the predicate holds for every item, false when it is false for one, else null.
+pub fn every(collection: &Value, predicate: impl Fn(&Value) -> Value) -> Value {
     match collection {
-        Value::Array(items) => Value::Bool(items.iter().all(predicate)),
+        Value::Array(items) => items.iter().fold(Value::Bool(true), |all, item| and(all, || predicate(item))),
         _ => Value::Null,
     }
 }
 
-pub fn some(collection: &Value, predicate: impl Fn(&Value) -> bool) -> Value {
+pub fn some(collection: &Value, predicate: impl Fn(&Value) -> Value) -> Value {
     match collection {
-        Value::Array(items) => Value::Bool(items.iter().any(predicate)),
+        Value::Array(items) => items.iter().fold(Value::Bool(false), |any, item| or(any, || predicate(item))),
         _ => Value::Null,
     }
 }
@@ -281,18 +319,17 @@ pub fn filter(collection: &Value, predicate: impl Fn(&Value) -> bool) -> Value {
     }
 }
 
-/// Inside a filter, a name is the item's property when the item has it, else the outer name.
-pub fn member_or(item: &Value, name: &str, outer: impl FnOnce() -> Value) -> Value {
-    match item.as_object().and_then(|o| o.get(name)) {
-        Some(value) => value.clone(),
-        None => outer(),
-    }
-}
-
 /// `list contains(list, element)`: null when `list` is not a list.
 pub fn list_contains(collection: &Value, element: &Value) -> Value {
     match collection {
-        Value::Array(items) => Value::Bool(items.iter().any(|i| equal(i, element))),
+        Value::Array(items) => is_in(element, items),
+        _ => Value::Null,
+    }
+}
+
+pub fn list_contains_time(collection: &Value, element: &Value) -> Value {
+    match collection {
+        Value::Array(items) => is_in_time(element, items),
         _ => Value::Null,
     }
 }
@@ -303,36 +340,20 @@ pub fn context(entries: Vec<(&str, Value)>) -> Value {
 }
 
 pub fn count(v: &Value) -> Value {
-    Value::from(v.as_array().map_or(0, Vec::len))
+    v.as_array().map_or(Value::Null, |items| Value::from(items.len()))
 }
 
-/// Null when an item is not a number, matching the NaN the siblings reach.
+/// In list order as binary64; the sum of nothing is 0, and one item that is no number makes it null.
 pub fn sum(v: &Value) -> Value {
     let Some(items) = v.as_array() else {
-        return Value::from(0);
+        return Value::Null;
     };
-    let mut total = 0.0;
-    for item in items {
-        match number(item) {
-            Some(x) => total += x,
-            None => return Value::Null,
-        }
-    }
-    num(total)
-}
-
-fn text(v: &Value) -> Option<String> {
-    match v {
-        Value::String(s) => Some(s.clone()),
-        Value::Number(n) => Some(n.to_string()),
-        Value::Bool(b) => Some(b.to_string()),
-        _ => None,
-    }
+    items.iter().map(number).sum::<Option<f64>>().map_or(Value::Null, |total| num(total + 0.0))
 }
 
 fn string_test(l: &Value, r: &Value, f: impl FnOnce(&str, &str) -> bool) -> Value {
-    match (text(l), text(r)) {
-        (Some(a), Some(b)) => Value::Bool(f(&a, &b)),
+    match (l, r) {
+        (Value::String(a), Value::String(b)) => Value::Bool(f(a, b)),
         _ => Value::Null,
     }
 }
@@ -378,23 +399,62 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
     )
 }
 
-/// Day number of an ISO `YYYY-MM-DD`, or of the date part of an ISO timestamp.
-fn parse_date(s: &str) -> Option<i64> {
+/// The two digits at `at`, when they are digits and at most `max`.
+fn two(b: &[u8], at: usize, max: i64) -> Option<i64> {
+    let pair = b.get(at..at + 2).filter(|p| p.iter().all(u8::is_ascii_digit))?;
+    Some(i64::from(pair[0] - b'0') * 10 + i64::from(pair[1] - b'0')).filter(|n| *n <= max)
+}
+
+const DAY_MS: i64 = 86_400_000;
+
+/// The years 0001 to 9999: what every language of the family can hold.
+fn in_range(millis: i64) -> bool {
+    (-62_135_596_800_000..=253_402_300_799_999).contains(&millis)
+}
+
+/// The instant of a date or date-time text in milliseconds, and whether it has a time of day.
+fn moment(s: &str) -> Option<(i64, bool)> {
     let b = s.as_bytes();
-    if b.len() < 10 || b[4] != b'-' || b[7] != b'-' || (b.len() > 10 && b[10] != b'T') {
+    let year = two(b, 0, 99)? * 100 + two(b, 2, 99)?;
+    let (month, day) = (two(b, 5, 12).filter(|m| *m > 0)?, two(b, 8, 31)?);
+    if b[4] != b'-' || b[7] != b'-' {
         return None;
     }
-    let digits = |r: std::ops::Range<usize>| -> Option<i64> {
-        b[r].iter().try_fold(0i64, |acc, c| {
-            c.is_ascii_digit().then(|| acc * 10 + i64::from(c - b'0'))
-        })
+    let days = days_from_civil(year, month, day);
+    if civil_from_days(days) != (year, month, day) {
+        return None;
+    }
+    if b.len() == 10 {
+        return Some((days * DAY_MS, false)).filter(|(at, _)| in_range(*at));
+    }
+    let (hour, minute) = (two(b, 11, 23)?, two(b, 14, 59)?);
+    if b[10] != b'T' || b[13] != b':' {
+        return None;
+    }
+    let mut at = 16;
+    let mut millis = (hour * 60 + minute) * 60_000;
+    if b.get(at) == Some(&b':') {
+        millis += two(b, at + 1, 59)? * 1000;
+        at += 3;
+        if b.get(at) == Some(&b'.') {
+            let digits = b[at + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
+            if digits == 0 {
+                return None;
+            }
+            millis += (0..3).fold(0, |n, i| n * 10 + if i < digits { i64::from(b[at + 1 + i] - b'0') } else { 0 });
+            at += 1 + digits;
+        }
+    }
+    let offset = match b.get(at) {
+        None => 0,
+        Some(b'Z') if b.len() == at + 1 => 0,
+        Some(sign @ (b'+' | b'-')) if b.len() == at + 6 && b[at + 3] == b':' => {
+            let minutes = two(b, at + 1, 23)? * 60 + two(b, at + 4, 59)?;
+            if *sign == b'+' { minutes } else { -minutes }
+        }
+        _ => return None,
     };
-    let (y, m, d) = (digits(0..4)?, digits(5..7)?, digits(8..10)?);
-    if !(1..=12).contains(&m) || d < 1 {
-        return None;
-    }
-    let days = days_from_civil(y, m, d);
-    (civil_from_days(days) == (y, m, d)).then_some(days)
+    Some((days * DAY_MS + millis - offset * 60_000, true)).filter(|(at, _)| in_range(*at))
 }
 
 fn format_date(days: i64) -> String {
@@ -402,21 +462,35 @@ fn format_date(days: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-/// `date(x)`: the ISO date of a date or timestamp string, null when it is not one.
+/// `date(x)`: the day of a date or date-time text in UTC, null when it is none.
 pub fn date(v: &Value) -> Value {
-    v.as_str()
-        .and_then(parse_date)
-        .map_or(Value::Null, |days| Value::String(format_date(days)))
+    v.as_str().and_then(moment).map_or(Value::Null, |(ms, _)| Value::String(format_date(ms.div_euclid(DAY_MS))))
 }
 
-/// A date shifted by whole days, back in ISO form.
+/// A date stays a date; a date-time keeps its time of day, in UTC with milliseconds.
 pub fn date_plus_days(v: &Value, days: i64) -> Value {
-    v.as_str()
-        .and_then(parse_date)
-        .map_or(Value::Null, |d| Value::String(format_date(d + days)))
+    let moment = v.as_str().and_then(moment);
+    let shifted = moment.and_then(|(ms, timed)| Some((days.checked_mul(DAY_MS)?.checked_add(ms).filter(|at| in_range(*at))?, timed)));
+    shifted.map_or(Value::Null, |(shifted, timed)| {
+        Value::String(if timed { format_moment(shifted) } else { format_date(shifted.div_euclid(DAY_MS)) })
+    })
+}
+
+#[cfg(test)]
+static STOPPED: std::sync::Mutex<Option<i64>> = std::sync::Mutex::new(None);
+
+/// The clock stands here from now on.
+#[cfg(test)]
+#[allow(dead_code, reason = "only tests of the clock stop it")]
+pub fn stop_at(millis: i64) {
+    *STOPPED.lock().expect("the clock") = Some(millis);
 }
 
 fn unix_millis() -> i64 {
+    #[cfg(test)]
+    if let Some(at) = *STOPPED.lock().expect("the clock") {
+        return at;
+    }
     let elapsed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
@@ -425,21 +499,24 @@ fn unix_millis() -> i64 {
 
 /// Today's UTC date as `YYYY-MM-DD`.
 pub fn today() -> Value {
-    Value::String(format_date(unix_millis().div_euclid(86_400_000)))
+    Value::String(format_date(unix_millis().div_euclid(DAY_MS)))
 }
 
-/// Now as a UTC ISO timestamp with milliseconds, `YYYY-MM-DDTHH:MM:SS.mmmZ`.
-pub fn now() -> Value {
-    let ms = unix_millis();
-    let of_day = ms.rem_euclid(86_400_000);
-    Value::String(format!(
+fn format_moment(ms: i64) -> String {
+    let of_day = ms.rem_euclid(DAY_MS);
+    format!(
         "{}T{:02}:{:02}:{:02}.{:03}Z",
-        format_date(ms.div_euclid(86_400_000)),
+        format_date(ms.div_euclid(DAY_MS)),
         of_day / 3_600_000,
         of_day / 60_000 % 60,
         of_day / 1000 % 60,
         of_day % 1000
-    ))
+    )
+}
+
+/// Now as a UTC ISO timestamp with milliseconds, `YYYY-MM-DDTHH:MM:SS.mmmZ`.
+pub fn now() -> Value {
+    Value::String(format_moment(unix_millis()))
 }
 
 /// Conversions for a mapping (0005) that assigns a computed value to a typed command field.

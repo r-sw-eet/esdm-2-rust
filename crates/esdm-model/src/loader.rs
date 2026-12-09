@@ -27,19 +27,30 @@ pub fn load_directory(directory: &Path) -> Result<Vec<RawDocument>, ModelError> 
             path: file.clone(),
             source,
         })?;
-        let parsed = parse_documents(&source).map_err(|message| ModelError::Yaml {
-            path: file.clone(),
-            message,
-        })?;
-        for document in parsed {
-            if let Value::Object(map) = document
-                && !map.is_empty()
-            {
-                documents.push(map);
-            }
-        }
+        let name = file.strip_prefix(directory).unwrap_or(&file).to_string_lossy();
+        documents.extend(parse_mappings(&source, &name)?);
     }
 
+    Ok(documents)
+}
+
+/// The mappings of a YAML stream, empty documents left out; what is none names its file.
+pub fn parse_mappings(source: &str, file: &str) -> Result<Vec<RawDocument>, ModelError> {
+    let fail = |message: String| ModelError::Yaml { path: file.to_owned(), message };
+    let merges = |line: &str| line.trim_start().trim_start_matches("- ").trim_start().strip_prefix("<<").is_some_and(|r| r.trim_start().starts_with(':'));
+    let parsed = parse_documents(source).map_err(|e| fail(e.lines().next().unwrap_or_default().to_owned()))?;
+    if source.lines().any(merges) {
+        return Err(fail("a merge key \"<<\" is not YAML 1.2, write the keys out".to_owned()));
+    }
+    let mut documents = Vec::new();
+    for document in parsed {
+        match document {
+            Value::Object(map) if map.is_empty() => {}
+            Value::Object(map) => documents.push(map),
+            Value::Null => {}
+            _ => return Err(fail("a document is not a YAML mapping".to_owned())),
+        }
+    }
     Ok(documents)
 }
 

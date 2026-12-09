@@ -149,7 +149,7 @@ pub fn modules_json(model: &Model, features: &Features, app: &str, target: &str)
         "roles": ["api", "worker", "all"],
         "services": ["eventstore", "readstore", "api", "worker"],
         "ops": ["status", "retry", "skip", "retry-instance", "skip-instance"],
-        "healthStatus": ["httpApi", "eventStore", "readStore", "subscriptions", "processes"],
+        "healthStatus": ["httpApi", "eventStore", "readStore", "subscriptions", "processes", "worker"],
     });
     if features.backend == Backend::Postgres {
         names_doc["eventStore"] = json!({ "table": "eventstore", "appendLock": 4711, "notifyChannel": "eventstore" });

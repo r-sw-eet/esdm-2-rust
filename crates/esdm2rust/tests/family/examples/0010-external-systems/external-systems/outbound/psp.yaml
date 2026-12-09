@@ -1,0 +1,19 @@
+system: psp
+base-url: ${PSP_BASE_URL}
+auth:
+  kind: bearer
+  env: PSP_API_KEY
+calls:
+  create-charge:
+    method: POST
+    path: /charges
+    body:
+      amount:
+        type: integer
+        from: command.amount
+      currency:
+        type: string
+        from: command.currency
+    retry:
+      times: 3
+      backoff: 2s

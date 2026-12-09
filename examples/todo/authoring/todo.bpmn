@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  Todo, authored as BPMN (proposal 0003). One pool, one aggregate: a task is added,
+  Todo, authored as BPMN (proposal 2001). One pool, one aggregate: a task is added,
   then renamed / completed / deleted for as long as it is open. The two loop-back
   flows are the point - a rename or a completion change returns the task to `open`,
   which is exactly what the state machine says.

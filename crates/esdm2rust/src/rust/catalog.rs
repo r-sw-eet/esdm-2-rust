@@ -1,11 +1,10 @@
-use esdm_model::Model;
+use esdm_model::{Model, Query, ReadModel};
 use serde_json::{Value, json};
 
 use super::feel;
-use super::read::resolvable_queries;
 use super::types::key;
 
-/// The 0004 model catalog the domain console reads from `GET /_dev/catalog`.
+/// The 1003 model catalog the domain console reads from `GET /_dev/catalog`.
 pub fn catalog(model: &Model) -> String {
     let mut contexts = Vec::new();
     for context in &model.bounded_contexts {
@@ -39,14 +38,17 @@ pub fn catalog(model: &Model) -> String {
             .queries
             .iter()
             .map(|q| {
-                let params = parameter_details(q);
-                json!({
+                let mut entry = json!({
                     "name": q.name,
                     "path": format!("{base}/{}", q.name),
-                    "kind": if q.parameters.fields.is_empty() { "list" } else { "get" },
-                    "params": params,
+                    "kind": if q.is_list { "list" } else { "get" },
+                    "params": parameter_details(q),
                     "readModel": q.read_model,
-                })
+                });
+                if let Some(search) = context.read_models.iter().find(|r| r.name == q.read_model).and_then(|r| search_part(q, r)) {
+                    entry["search"] = search;
+                }
+                entry
             })
             .collect();
         let mut read_models = Vec::new();
@@ -55,12 +57,13 @@ pub fn catalog(model: &Model) -> String {
                 .columns
                 .fields
                 .iter()
-                .map(|c| json!({ "name": key(&c.name), "type": c.json_type, "identity": c.is_identity }))
+                .map(|c| json!({ "name": key(&c.name), "type": c.json_type, "identity": c.name == read_model.key() }))
                 .collect();
-            let list_path = resolvable_queries(context)
-                .into_iter()
-                .find(|(q, r)| r.name == read_model.name && q.parameters.fields.is_empty())
-                .map_or(Value::Null, |(q, _)| Value::from(format!("{base}/{}", q.name)));
+            let list_path = context
+                .queries
+                .iter()
+                .find(|q| q.read_model == read_model.name && q.is_list && !q.parameters.fields.iter().any(|f| f.required && !f.has_default))
+                .map(|q| format!("{base}/{}", q.name));
             let projected = read_model.projections.iter().find_map(|p| context.aggregate(&p.aggregate));
             let state_machine = match (projected, read_model.columns.has("status")) {
                 (Some(aggregate), true) => aggregate.state_machine.as_ref().map_or(Value::Null, |machine| {
@@ -98,7 +101,7 @@ pub fn catalog(model: &Model) -> String {
 }
 
 /// 0008 section 5: each parameter with its `type`, `required`, `default`, `maximum` and `enum`.
-fn parameter_details(q: &esdm_model::Query) -> Vec<Value> {
+fn parameter_details(q: &Query) -> Vec<Value> {
     let schema = super::query::params_schema(q);
     let required: Vec<&str> = schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     let properties = schema["properties"].as_object().cloned().unwrap_or_default();
@@ -107,11 +110,31 @@ fn parameter_details(q: &esdm_model::Query) -> Vec<Value> {
         .map(|(name, def)| {
             let mut entry = json!({ "name": name, "type": def["type"], "required": required.contains(&name.as_str()) });
             for detail in ["default", "maximum", "enum"] {
-                if let Some(value) = def.get(detail) {
-                    entry[detail] = value.clone();
-                }
+                entry[detail] = def.get(detail).cloned().unwrap_or_default();
             }
             entry
         })
         .collect()
+}
+
+/// The search settings of a list query, named like the annotations and with their defaults filled in.
+fn search_part(query: &Query, read_model: &ReadModel) -> Option<Value> {
+    let spec = super::query::search_spec(read_model).ok()?.filter(|_| query.is_list)?;
+    Some(json!({
+        "fields": spec.fields.iter().map(|(name, weight)| json!({ "name": key(name), "weight": whole(*weight) })).collect::<Vec<_>>(),
+        "settings": {
+            "search-prefix": spec.prefix,
+            "search-typos": spec.typos,
+            "search-second-spelling": spec.second_spelling,
+            "search-synonyms": spec.synonyms,
+            "search-stemming": if spec.stemming { "light" } else { "off" },
+            "search-prefixes": spec.branch_fields,
+        },
+        "facets": super::query::facets(query).iter().map(|f| key(f)).collect::<Vec<_>>(),
+        "near": spec.geo.is_some() && query.parameters.has("near"),
+    }))
+}
+
+fn whole(weight: f64) -> Value {
+    if weight.fract() == 0.0 { json!(weight as i64) } else { json!(weight) }
 }

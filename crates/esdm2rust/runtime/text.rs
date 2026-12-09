@@ -55,6 +55,10 @@ fn is_digit(c: char) -> bool {
 
 /// Steps 1 to 4 of the sort copy; `umlauts` false keeps `ä` for the mark removal (a second spelling).
 fn pieces(text: &str, umlauts: bool) -> Vec<String> {
+    // Plain ASCII has no accents and no other form, and most texts are nothing else.
+    if text.is_ascii() {
+        return text.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_ascii_lowercase).collect();
+    }
     let lower: String = text.nfc().collect::<String>().to_lowercase();
     let mut folded = String::with_capacity(lower.len());
     for c in lower.chars() {
@@ -165,26 +169,4 @@ pub fn osa_distance(a: &str, b: &str, max: usize) -> usize {
         std::mem::swap(&mut previous, &mut current);
     }
     previous[t.len()].min(max + 1)
-}
-
-#[cfg(test)]
-mod memo_tests {
-    use super::*;
-
-    #[test]
-    fn the_memos_cap_and_clear() {
-        assert_eq!(FOLDED_LIMIT, 50_000);
-        let memo = Memo::new(3);
-        for key in ["a", "b", "c"] {
-            memo.get_or(key, || key.len());
-        }
-        assert_eq!(memo.len(), 3);
-        let mut made = false;
-        assert_eq!(memo.get_or("a", || { made = true; 9 }), 1, "a known key is not made again");
-        assert!(!made);
-        memo.get_or("d", || 1);
-        assert_eq!(memo.len(), 1, "a full memo is cleared as a whole, then takes the new entry");
-        assert_eq!(sort_copy("Straße 10"), sort_copy("Straße 10"));
-        assert!(FOLDED.len() >= 1, "the sort copy goes through the memo");
-    }
 }

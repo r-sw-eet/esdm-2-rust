@@ -53,7 +53,7 @@ scenarios:
       command: dispatch-shipment
       data: { id: "c0000000-0000-0000-0000-000000000002" }
     then:
-      rejection: { reason: an unpacked shipment cannot be dispatched }
+      rejection: { invariant: an-unpacked-shipment-cannot-be-dispatched }
 
   # FEEL guard: dispatch-shipment admits `when weight > 0`; here weight is 0.
   - name: reject-dispatching-a-weightless-shipment
@@ -66,4 +66,4 @@ scenarios:
       command: dispatch-shipment
       data: { id: "c0000000-0000-0000-0000-000000000002" }
     then:
-      rejection: { reason: a shipment with no weight cannot be dispatched }
+      rejection: { invariant: a-shipment-with-no-weight-cannot-be-dispatched }

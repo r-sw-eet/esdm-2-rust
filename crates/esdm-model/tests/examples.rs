@@ -56,7 +56,7 @@ fn every_example_and_extension_model_loads() {
             "{} has no aggregate",
             dir.display()
         );
-        for aggregate in model.aggregates() {
+        for aggregate in model.aggregates().into_iter().filter(|a| !a.free) {
             assert!(
                 aggregate.state.has(&aggregate.identity_field),
                 "{}: {}",
@@ -139,7 +139,7 @@ fn todo_resolves_lifecycles_types_and_the_state_machine() {
     assert_eq!(reject.given.len(), 2);
     assert_eq!(
         reject.rejection_reason.as_deref(),
-        Some("a deleted task cannot be renamed")
+        Some("a-deleted-task-cannot-be-renamed")
     );
     assert_eq!(feature.scenarios[2].command_data["completed"], json!(true));
 }
@@ -164,11 +164,11 @@ fn manufacturing_carries_feel_guards_and_the_policy_mapping() {
     assert_eq!(model.policies.len(), 1);
     let policy = &model.policies[0];
     assert_eq!(
-        (policy.handle_context.as_str(), policy.handle_event.as_str()),
+        (policy.handles[0].bounded_context.as_str(), policy.handles[0].event.as_str()),
         ("intake", "request-submitted")
     );
     assert_eq!(
-        (policy.emit_aggregate.as_str(), policy.emit_command.as_str()),
+        (policy.emits[0].aggregate.as_str(), policy.emits[0].command.as_str()),
         ("quote", "draft-quote")
     );
     assert!(policy.mapping.starts_with("{ requestId: id,"));
@@ -184,8 +184,8 @@ fn commerce_and_factory_span_contexts_with_policies() {
         .collect();
     assert_eq!(contexts, ["sales", "warehouse"]);
     let fulfil = &commerce.policies[0];
-    assert_eq!(fulfil.handle_event, "order-approved");
-    assert_eq!(fulfil.emit_context, "warehouse");
+    assert_eq!(fulfil.handles[0].event, "order-approved");
+    assert_eq!(fulfil.emits[0].bounded_context, "warehouse");
     assert_eq!(fulfil.mapping, "");
     let order_feature = commerce
         .features
@@ -256,7 +256,7 @@ fn extension_examples_resolve_their_specific_parts() {
         .collect();
     assert_eq!(contexts, ["billing", "listing"]);
 
-    let bpmn = extension("0003-bpmn-to-esdm/emitted");
+    let bpmn = extension("2001-bpmn-to-esdm/emitted");
     assert!(
         bpmn.aggregate("orders", "order")
             .unwrap()
@@ -307,8 +307,9 @@ fn dump(model: &Model) -> Value {
                 "command": s.command_name, "data": s.command_data,
                 "then": s.then_events.iter().map(|g| json!([g.event, g.data])).collect::<Vec<_>>(),
                 "rejection": s.rejection_reason })).collect::<Vec<_>>() })).collect::<Vec<_>>(),
-        "policies": model.policies.iter().map(|p| json!([p.name, p.handle_context, p.handle_aggregate, p.handle_event,
-            p.emit_context, p.emit_aggregate, p.emit_command, p.mapping])).collect::<Vec<_>>(),
+        "policies": model.policies.iter().map(|p| json!([p.name,
+            p.handles.iter().map(|h| json!([h.bounded_context, h.aggregate, h.event])).collect::<Vec<_>>(),
+            p.emits.iter().map(|c| json!([c.bounded_context, c.aggregate, c.command])).collect::<Vec<_>>(), p.mapping])).collect::<Vec<_>>(),
     })
 }
 

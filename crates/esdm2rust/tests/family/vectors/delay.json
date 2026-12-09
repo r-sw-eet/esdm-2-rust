@@ -1,0 +1,29 @@
+{
+  "suite": "delay",
+  "function": "failure.delay",
+  "description": "The pause in milliseconds after the n-th failed try. A transient failure is retried for ever, so a large n must stay at the cap and never overflow.",
+  "cases": [
+    {"id":"n-1","input":{"n":1},"expect":{"value":500}},
+    {"id":"n-2","input":{"n":2},"expect":{"value":1000}},
+    {"id":"n-3","input":{"n":3},"expect":{"value":2000}},
+    {"id":"n-4","input":{"n":4},"expect":{"value":4000}},
+    {"id":"n-5","input":{"n":5},"expect":{"value":8000}},
+    {"id":"n-6","input":{"n":6},"expect":{"value":16000}},
+    {"id":"n-7","input":{"n":7},"expect":{"value":30000}},
+    {"id":"n-8","input":{"n":8},"expect":{"value":30000}},
+    {"id":"n-9","input":{"n":9},"expect":{"value":30000}},
+    {"id":"n-10","input":{"n":10},"expect":{"value":30000}},
+    {"id":"n-16","input":{"n":16},"expect":{"value":30000}},
+    {"id":"n-31","input":{"n":31},"expect":{"value":30000}},
+    {"id":"n-32","input":{"n":32},"expect":{"value":30000}},
+    {"id":"n-33","input":{"n":33},"expect":{"value":30000}},
+    {"id":"n-55","input":{"n":55},"expect":{"value":30000}},
+    {"id":"n-63","input":{"n":63},"expect":{"value":30000}},
+    {"id":"n-64","input":{"n":64},"expect":{"value":30000}},
+    {"id":"n-65","input":{"n":65},"expect":{"value":30000}},
+    {"id":"n-100","input":{"n":100},"expect":{"value":30000}},
+    {"id":"n-1024","input":{"n":1024},"expect":{"value":30000}},
+    {"id":"n-1100","input":{"n":1100},"expect":{"value":30000}},
+    {"id":"n-1000000","input":{"n":1000000},"expect":{"value":30000}}
+  ]
+}

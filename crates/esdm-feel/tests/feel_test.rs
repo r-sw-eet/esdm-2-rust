@@ -27,8 +27,10 @@ fn parses_comparisons_with_clock_functions() {
             l: id("validUntil"),
             r: Box::new(Node::Call {
                 func: "today".into(),
-                args: vec![]
-            })
+                args: vec![],
+                time: false,
+            }),
+            time: false,
         }
     );
 }
@@ -51,7 +53,8 @@ fn parses_membership_over_literal_lists() {
         parse("status in [\"sent\", \"drafted\"]").unwrap(),
         Node::In {
             e: id("status"),
-            list: vec![Node::Str("sent".into()), Node::Str("drafted".into())]
+            list: vec![Node::Str("sent".into()), Node::Str("drafted".into())],
+            time: false,
         }
     );
 }
@@ -203,13 +206,13 @@ fn date_arithmetic_is_a_shift_and_the_duration_is_resolved_at_generation() {
         &parse("validUntil + duration(\"P1M\") >= today()").unwrap(),
         &any,
     );
-    assert_eq!(months, Err(EmitError::UnsupportedDuration("P1M".into())));
+    assert_eq!(months, Err(EmitError::Duration));
     assert_eq!(
         months.unwrap_err().to_string(),
-        "unsupported duration \"P1M\" - use P<n>D or P<n>W"
+        "duration() takes a literal of the form P<n>D or P<n>W"
     );
     let computed = Emitter::default().value(&parse("validUntil + duration(unit)").unwrap(), &any);
-    assert_eq!(computed, Err(EmitError::DurationNotLiteral));
+    assert_eq!(computed, Err(EmitError::Duration));
 }
 
 #[test]
@@ -259,7 +262,7 @@ fn the_quantifier_variable_shadows_a_field_of_the_same_name() {
     let code = rust("some tags in tags satisfies tags = \"x\"");
     assert_eq!(
         code,
-        "rt::some(&rt::val(&state.tags), |_feel_tags: &rt::Value| rt::truthy(&rt::eq(&rt::val(_feel_tags), &rt::Value::from(\"x\"))))"
+        "rt::some(&rt::val(&state.tags), |_feel_tags: &rt::Value| rt::eq(&rt::val(_feel_tags), &rt::Value::from(\"x\")))"
     );
 }
 
@@ -286,5 +289,5 @@ fn literals_emit_as_valid_rust() {
     assert_eq!(rust("007"), "rt::Value::from(7_i64)");
     assert_eq!(rust("\"a\\b\""), "rt::Value::from(\"a\\\\b\")");
     assert_eq!(rust("null"), "rt::Value::Null");
-    assert_eq!(rust("FALSE"), "rt::Value::Bool(false)");
+    assert_eq!(rust("false"), "rt::Value::Bool(false)");
 }

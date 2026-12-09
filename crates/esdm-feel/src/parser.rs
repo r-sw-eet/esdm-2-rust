@@ -50,7 +50,7 @@ impl Parser {
 
     fn is_keyword(&self, keyword: &str) -> bool {
         let token = self.peek();
-        token.kind == Kind::Name && token.value.to_lowercase() == keyword
+        token.kind == Kind::Name && token.value == keyword
     }
 
     fn eat(&mut self, value: &str) -> Result<(), ParseError> {
@@ -209,6 +209,7 @@ impl Parser {
                 node = Node::Filter {
                     list: Box::new(node),
                     predicate: Box::new(predicate),
+                    names: None,
                 };
             } else {
                 return Ok(node);
@@ -249,21 +250,21 @@ impl Parser {
     }
 
     /// The function name if this token, plus maybe the next, starts a supported call.
-    fn two_word_function(&self, lower: &str) -> Option<String> {
-        if (lower == "starts" || lower == "ends")
-            && self.value_at(1).map(str::to_lowercase).as_deref() == Some("with")
+    fn two_word_function(&self, name: &str) -> Option<String> {
+        if (name == "starts" || name == "ends")
+            && self.value_at(1) == Some("with")
             && self.value_at(2) == Some("(")
         {
-            return Some(format!("{lower} with"));
+            return Some(format!("{name} with"));
         }
-        if lower == "list"
-            && self.value_at(1).map(str::to_lowercase).as_deref() == Some("contains")
+        if name == "list"
+            && self.value_at(1) == Some("contains")
             && self.value_at(2) == Some("(")
         {
             return Some("list contains".to_owned());
         }
-        if FUNCTIONS.contains(&lower) && self.value_at(1) == Some("(") {
-            return Some(lower.to_owned());
+        if FUNCTIONS.contains(&name) && self.value_at(1) == Some("(") {
+            return Some(name.to_owned());
         }
 
         None
@@ -291,6 +292,7 @@ impl Parser {
             return Ok(Node::In {
                 e: Box::new(left),
                 list: Vec::new(),
+                time: false,
             });
         }
 
@@ -312,6 +314,7 @@ impl Parser {
         Ok(Node::In {
             e: Box::new(left),
             list: items,
+            time: false,
         })
     }
 
@@ -365,18 +368,16 @@ impl Parser {
     }
 
     fn parse_name(&mut self, name: String) -> Parsed {
-        let lower = name.to_lowercase();
-
-        if lower == "null" {
+        if name == "null" {
             self.advance();
             return Ok(Node::Null);
         }
-        if lower == "true" || lower == "false" {
+        if name == "true" || name == "false" {
             self.advance();
-            return Ok(Node::Bool(lower == "true"));
+            return Ok(Node::Bool(name == "true"));
         }
 
-        if let Some(func) = self.two_word_function(&lower) {
+        if let Some(func) = self.two_word_function(&name) {
             self.advance();
             if func.contains(' ') {
                 self.advance();
@@ -384,16 +385,18 @@ impl Parser {
             return Ok(Node::Call {
                 func,
                 args: self.arguments()?,
+                time: false,
             });
         }
 
-        if lower == "today" || lower == "now" {
+        if name == "today" || name == "now" {
             self.advance();
             self.eat("(")?;
             self.eat(")")?;
             return Ok(Node::Call {
-                func: lower,
+                func: name,
                 args: Vec::new(),
+                time: false,
             });
         }
 

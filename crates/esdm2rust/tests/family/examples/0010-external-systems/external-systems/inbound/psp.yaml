@@ -1,0 +1,17 @@
+system: psp
+routes:
+  receive-payment-settled:
+    capability: receive-payment-settled
+    path: /hooks/psp/payment-settled
+    token:
+      kind: hmac
+      env: PSP_WEBHOOK_SECRET
+      header: X-Signature
+    payload: "{ id: paymentId, amount: amount }"
+    command:
+      boundedContext: billing
+      aggregate: payment
+      name: settle-payment
+    answer:
+      status: 200
+      idempotent: true

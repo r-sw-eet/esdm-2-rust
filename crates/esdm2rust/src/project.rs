@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Component, Path};
 
 /// The emitted file tree: relative path to contents, written in one go.
 #[derive(Debug, Default)]
@@ -18,23 +18,18 @@ impl GeneratedProject {
         &self.files
     }
 
-    /// Replaces `dir` with exactly this tree, so a renamed model element leaves no stale file.
-    /// `target/` survives, so regenerating does not throw away the app's build cache.
+    /// Writes the tree and removes what the last generation wrote there and this one does not. Every other file of the
+    /// folder stays as it is.
     pub fn write_to(&self, dir: &Path) -> io::Result<()> {
-        if dir.is_dir() {
-            for entry in fs::read_dir(dir)? {
-                let entry = entry?;
-                if entry.file_name() == "target" {
-                    continue;
-                }
-                if entry.file_type()?.is_dir() {
-                    fs::remove_dir_all(entry.path())?;
-                } else {
-                    fs::remove_file(entry.path())?;
-                }
+        let stale = last_written(dir)?.into_iter().filter(|path| !self.files.contains_key(path));
+        for path in stale {
+            match fs::remove_file(dir.join(path)) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                _ => {}
             }
         }
-        for (path, contents) in &self.files {
+        let list: String = self.files.keys().map(|path| format!("{path}\n")).collect();
+        for (path, contents) in self.files.iter().chain([(&LIST.to_owned(), &list)]) {
             let full = dir.join(path);
             if let Some(parent) = full.parent() {
                 fs::create_dir_all(parent)?;
@@ -43,4 +38,18 @@ impl GeneratedProject {
         }
         Ok(())
     }
+}
+
+/// The generator's own list of what it wrote, one path per line.
+const LIST: &str = ".generated-files";
+
+/// The files of the last generation; a line that leads out of the folder is none of them.
+fn last_written(dir: &Path) -> io::Result<Vec<String>> {
+    let list = match fs::read_to_string(dir.join(LIST)) {
+        Ok(list) => list,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let inside = |path: &&str| !path.is_empty() && Path::new(path).components().all(|part| matches!(part, Component::Normal(_)));
+    Ok(list.lines().filter(inside).map(str::to_owned).collect())
 }

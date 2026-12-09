@@ -69,7 +69,7 @@ scenarios:
       command: confirm-order
       data: { id: "f0000000-0000-0000-0000-000000000001" }
     then:
-      rejection: { reason: an unreviewed order cannot be confirmed }
+      rejection: { invariant: an-unreviewed-order-cannot-be-confirmed }
 
   # FEEL guard: confirm-order admits `when creditOk = true`; here credit is declined.
   - name: reject-confirming-a-credit-declined-order
@@ -82,4 +82,4 @@ scenarios:
       command: confirm-order
       data: { id: "f0000000-0000-0000-0000-000000000001" }
     then:
-      rejection: { reason: an order without approved credit cannot be confirmed }
+      rejection: { invariant: an-order-without-approved-credit-cannot-be-confirmed }

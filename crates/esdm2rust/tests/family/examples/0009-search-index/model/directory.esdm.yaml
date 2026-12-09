@@ -1,0 +1,266 @@
+apiVersion: schema.esdm.io/core/v1
+kind: domain
+name: directory
+description: >-
+  A regional company directory with word search. Visitors type words, narrow the result by
+  district and branch, see how many companies each choice leaves, and sort by relevance, name,
+  the day a company was listed, or distance from a point.
+---
+apiVersion: schema.esdm.io/core/v1
+kind: bounded-context
+name: listing
+scope:
+  domain: directory
+---
+apiVersion: schema.esdm.io/core/v1
+kind: aggregate
+name: company
+scope:
+  domain: directory
+  boundedContext: listing
+identifiedBy:
+  source: state
+  field: id
+state:
+  type: object
+  properties:
+    id: { type: string }
+    slug: { type: string }
+    name: { type: string }
+  required: [id, slug, name]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: listed
+scope:
+  domain: directory
+  boundedContext: listing
+  aggregate: company
+data:
+  type: object
+  properties:
+    id: { type: string }
+    slug: { type: string }
+    name: { type: string }
+    city: { type: string }
+    district: { type: string }
+    branchCodes:
+      type: array
+      items: { type: string }
+    branchTitles:
+      type: array
+      items: { type: string }
+    description: { type: string }
+    lat: { type: number }
+    lng: { type: number }
+    listedOn: { type: string, format: date }
+  required: [id, slug, name, city, district, branchCodes, branchTitles, description, lat, lng, listedOn]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: event
+name: renamed
+scope:
+  domain: directory
+  boundedContext: listing
+  aggregate: company
+data:
+  type: object
+  properties:
+    id: { type: string }
+    name: { type: string }
+  required: [id, name]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: list-company
+scope:
+  domain: directory
+  boundedContext: listing
+  aggregate: company
+data:
+  type: object
+  properties:
+    slug: { type: string }
+    name: { type: string }
+    city: { type: string }
+    district: { type: string }
+    branchCodes:
+      type: array
+      items: { type: string }
+    branchTitles:
+      type: array
+      items: { type: string }
+    description: { type: string }
+    lat: { type: number }
+    lng: { type: number }
+    listedOn: { type: string, format: date }
+  required: [slug, name, city, district, branchCodes, branchTitles, description, lat, lng, listedOn]
+publishes: [listed]
+---
+apiVersion: schema.esdm.io/core/v1
+kind: command
+name: rename-company
+scope:
+  domain: directory
+  boundedContext: listing
+  aggregate: company
+data:
+  type: object
+  properties:
+    id: { type: string }
+    name: { type: string }
+  required: [id, name]
+publishes: [renamed]
+---
+# Proposal 0009: the read model names the fields that word search reads, with their weights, and
+# the two fields that hold a company's position.
+apiVersion: schema.esdm.io/core/v1
+kind: read-model
+name: companies
+metadata:
+  annotations:
+    esdm-extensions.io/search-fields: name^3, branchTitles^1.5, city, description
+    esdm-extensions.io/geo-point: lat, lng
+scope:
+  domain: directory
+  boundedContext: listing
+paradigm: search-index
+schema:
+  type: object
+  properties:
+    id: { type: string }
+    slug: { type: string }
+    name: { type: string }
+    city: { type: string }
+    district: { type: string }
+    branchCodes:
+      type: array
+      items: { type: string }
+    branchTitles:
+      type: array
+      items: { type: string }
+    description: { type: string }
+    lat: { type: number }
+    lng: { type: number }
+    listedOn: { type: string, format: date }
+  required: [id, slug, name, city, district, branchCodes, branchTitles, description, lat, lng, listedOn]
+projections:
+  - boundedContext: listing
+    aggregate: company
+    event: listed
+    rule: Insert a row with every field of the event.
+  - boundedContext: listing
+    aggregate: company
+    event: renamed
+    rule: Set name to the event's name.
+---
+# Proposal 0008 gives the filters, the sort and the pages; proposal 0009 adds q, near and the
+# facet counts.
+apiVersion: schema.esdm.io/core/v1
+kind: query
+name: find-companies
+description: >-
+  The directory search. Every filter is optional. Without words, the query pages through all
+  companies by name.
+metadata:
+  annotations:
+    esdm-extensions.io/lang: feel
+    esdm-extensions.io/facets: district, branchCodes
+scope:
+  domain: directory
+  boundedContext: listing
+readModel: companies
+paradigm: search-index
+parameters:
+  type: object
+  properties:
+    q: { type: string, maxLength: 120 }
+    districts:
+      type: array
+      items: { type: string }
+    branch: { type: string }
+    near: { type: string }
+    sort:
+      type: string
+      enum: ["relevance,name", name, -listedOn, distance]
+      default: "relevance,name"
+    page: { type: integer, minimum: 1, default: 1 }
+    pageSize: { type: integer, minimum: 1, maximum: 50, default: 15 }
+constraints:
+  - name: in-districts
+    rule: list contains(districts, row.district)
+  - name: in-branch
+    rule: list contains(row.branchCodes, branch)
+result:
+  type: array
+  items:
+    type: object
+---
+# Proposal 0009 settings: the same companies, searched with other rules. A prefix needs 4 letters,
+# a typo is allowed from 4 letters (two from 8), no word keeps a second spelling, and the
+# synonym and stemming settings are on: werkzeugmaschinen also matches the listed partners,
+# and both sides are lightly stemmed before matching.
+apiVersion: schema.esdm.io/core/v1
+kind: read-model
+name: companies-tuned
+metadata:
+  annotations:
+    esdm-extensions.io/search-fields: name^3, branchTitles^1.5, city, description
+    esdm-extensions.io/search-prefix: "4"
+    esdm-extensions.io/search-typos: "4, 8"
+    esdm-extensions.io/search-second-spelling: "off"
+    esdm-extensions.io/search-synonyms: "zerspanung = fraesen, drehen"
+    esdm-extensions.io/search-stemming: "light"
+    esdm-extensions.io/search-prefixes: "branches"
+scope:
+  domain: directory
+  boundedContext: listing
+paradigm: search-index
+schema:
+  type: object
+  properties:
+    id: { type: string }
+    name: { type: string }
+    city: { type: string }
+    branchTitles:
+      type: array
+      items: { type: string }
+    description: { type: string }
+  required: [id, name, city, branchTitles, description]
+projections:
+  - boundedContext: listing
+    aggregate: company
+    event: listed
+    rule: Insert a row with id, name, city, branchTitles and description.
+  - boundedContext: listing
+    aggregate: company
+    event: renamed
+    rule: Set name to the event's name.
+---
+apiVersion: schema.esdm.io/core/v1
+kind: query
+name: find-companies-tuned
+description: >-
+  The word search over the tuned read model.
+metadata:
+  annotations:
+    esdm-extensions.io/lang: feel
+scope:
+  domain: directory
+  boundedContext: listing
+readModel: companies-tuned
+paradigm: search-index
+parameters:
+  type: object
+  properties:
+    q: { type: string, maxLength: 120 }
+    sort:
+      type: string
+      enum: ["relevance,name"]
+      default: "relevance,name"
+    page: { type: integer, minimum: 1, default: 1 }
+    pageSize: { type: integer, minimum: 1, maximum: 50, default: 15 }
+result:
+  type: array
+  items:
+    type: object

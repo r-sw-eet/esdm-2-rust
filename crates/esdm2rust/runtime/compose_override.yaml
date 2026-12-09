@@ -1,0 +1,32 @@
+# Local work only: `docker compose up` reads this file by itself, `docker compose -f compose.yaml up` does not.
+# It has a known token for the event store, opens both stores to this machine and switches the domain
+# console on (/_dev/* and CORS); never deploy it. `!reset` needs Docker Compose 2.24 or later.
+services:
+  eventstore:
+    secrets: !reset []
+    command:
+      - run
+      - --api-token=dev-insecure-token-do-not-use-in-production
+      - --data-directory=/var/lib/esdb
+      - --http-enabled
+      - --https-enabled=false
+      - --with-ui
+    healthcheck:
+      test: ["CMD", "eventsourcingdb", "diagnostics", "--url", "http://localhost:3000", "--api-token", "dev-insecure-token-do-not-use-in-production"]
+    ports:
+      - "127.0.0.1:3000:3000"
+
+  readstore:
+    ports:
+      - "127.0.0.1:27018:27017"
+
+  api:
+    environment:
+      ESDB_API_TOKEN: dev-insecure-token-do-not-use-in-production
+      DEV_CONSOLE: "true"
+    ports: !override
+      - "127.0.0.1:8080:8080"
+
+  worker:
+    environment:
+      ESDB_API_TOKEN: dev-insecure-token-do-not-use-in-production

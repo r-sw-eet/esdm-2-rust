@@ -12,7 +12,12 @@ const WINDOW: usize = 50;
 const CATALOG: &str = include_str!("../catalog.json");
 const BPMN: &str = include_str!("../bpmn.xml");
 
-/// The 0004 dev contract for an external domain console. Never expose it in production.
+/// The console surface is on with exactly `DEV_CONSOLE=true`; it shows every event, so a deployment leaves it out.
+pub fn is_on() -> bool {
+    std::env::var("DEV_CONSOLE").is_ok_and(|value| value == "true")
+}
+
+/// The 1003 contract for an external domain console.
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/_dev/catalog", get(dev_catalog))
@@ -28,7 +33,7 @@ async fn dev_bpmn() -> impl IntoResponse {
     ([(header::CONTENT_TYPE, "application/xml")], BPMN)
 }
 
-/// The newest events in the uniform 0004 row shape, newest first.
+/// The newest events in the uniform 1003 row shape, newest first.
 async fn dev_events(State(app): State<AppState>) -> Result<impl IntoResponse, ApiError> {
     let rows: Vec<Value> = app
         .store

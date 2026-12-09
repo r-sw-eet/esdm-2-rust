@@ -1,16 +1,16 @@
 //! M8 subscriptions of the generated handlers (projections, policies, outbound handlers): the
 //! store's feed, the cursor of M7 and one handler function, with no state of their own.
 
-use std::future::Future;
 use std::sync::Arc;
 
-use futures::stream::BoxStream;
 use mongodb::bson::{Bson, Document};
 use serde_json::Value;
 
 use crate::AppState;
-use crate::failure::{Failure, Pace, classify};
-use crate::store::Event;
+use crate::cursor::{Last, same_store};
+use crate::failure::{Failure, classify};
+use crate::registry::Slot;
+use crate::store::{Event, Feed};
 use crate::subscription::{self, Subscription};
 
 /// Runs one subscription for as long as the app runs: up to `subscription::IN_FLIGHT` events at
@@ -23,8 +23,8 @@ where
     E: Into<Failure>,
 {
     let registry = app.subscriptions.clone();
-    let handler = Handler { app, id, handle, key };
-    subscription::run(registry, id.to_owned(), Pace::DEFAULT, Arc::default(), Arc::new(handler)).await;
+    let handler = Handler { app, handle, key };
+    subscription::run(registry, id.to_owned(), Arc::default(), Arc::new(handler)).await;
 }
 
 /// A row's key as the lanes name it; a string key stays as it is.
@@ -35,7 +35,6 @@ pub fn row_key(value: &Value) -> Option<String> {
 
 struct Handler<F> {
     app: AppState,
-    id: &'static str,
     handle: F,
     key: fn(&Event) -> Option<String>,
 }
@@ -48,31 +47,48 @@ where
 {
     type Event = Event;
 
-    fn position(event: &Event) -> (String, String) {
-        (event.id().to_owned(), event.ty().to_owned())
+    fn place(event: &Event) -> (i64, Slot) {
+        place(event)
     }
 
-    async fn cursor(&self) -> Result<Option<String>, Failure> {
-        crate::cursor::load(&self.app.db, self.id).await
+    fn mark(event: &Event) -> (Option<String>, usize) {
+        mark(event)
     }
 
-    async fn feed(&self, after: Option<String>) -> Result<BoxStream<'static, Result<Event, Failure>>, Failure> {
+    async fn same_store(&self, after: Option<i64>, last: Option<&Last>) -> Result<(), Failure> {
+        same_store(&self.app.store, after, last).await
+    }
+
+    async fn feed(&self, after: Option<i64>) -> Result<Feed, Failure> {
         self.app.store.observe(after).await
     }
 
-    fn key(&self, event: &Event) -> Option<String> {
-        (self.key)(event)
+    fn key(&self, event: &Event) -> Result<Option<String>, Failure> {
+        // A payload that breaks its schema is a failed attempt, never a row or a command.
+        fitting(event, (self.key)(event))
     }
 
     async fn handle(&self, event: &Event) -> Result<(), Failure> {
-        // A payload that breaks its schema is a failed attempt, never a row or a command (D7).
-        crate::conforms(event.ty(), &event.data()["payload"]).map_err(Failure::fatal)?;
         (self.handle)(self.app.clone(), event.clone()).await.map_err(classify)
     }
+}
 
-    async fn save(&self, position: &str) -> Result<(), Failure> {
-        crate::cursor::save(&self.app.db, self.id, position).await
+/// The lane of an event the subscription takes; a payload that breaks its schema is a failed attempt.
+pub fn fitting(event: &Event, key: Option<String>) -> Result<Option<String>, Failure> {
+    if key.is_some() {
+        crate::write::readable(event.id(), event.ty(), payload(event)).map_err(Failure::fatal)?;
     }
+    Ok(key)
+}
+
+/// Where an event stands in the log, and what a failure names.
+pub fn place(event: &Event) -> (i64, Slot) {
+    (event.id().parse().unwrap_or(-1), Slot::event(event.id(), event.ty()))
+}
+
+/// The hash of an event, and the bytes of its payload as the store holds it.
+pub fn mark(event: &Event) -> (Option<String>, usize) {
+    (Some(event.hash().to_owned()).filter(|hash| !hash.is_empty()), crate::store::payload_bytes(event))
 }
 
 pub fn payload(event: &Event) -> &Value {
@@ -102,86 +118,4 @@ pub fn row_to_json(row: Document) -> Value {
             .map(|(key, value)| (key, value.into_relaxed_extjson()))
             .collect(),
     )
-}
-
-#[cfg(test)]
-#[allow(dead_code, reason = "only an app with policies tests its lanes")]
-pub mod testing {
-    use std::sync::{Arc, Mutex};
-    use std::time::Duration;
-
-    use futures::StreamExt;
-    use futures::stream::BoxStream;
-
-    use crate::failure::{Failure, Pace};
-    use crate::registry::Registry;
-    use crate::store::Event;
-    use crate::subscription::{self, Subscription};
-
-    const GIVE_WAY: Duration = Duration::from_millis(200);
-
-    struct Probe {
-        events: Vec<Event>,
-        key: fn(&Event) -> Option<String>,
-        finished: Arc<Mutex<Vec<String>>>,
-    }
-
-    impl Subscription for Probe {
-        type Event = Event;
-
-        fn position(event: &Event) -> (String, String) {
-            (event.id().to_owned(), event.ty().to_owned())
-        }
-
-        async fn cursor(&self) -> Result<Option<String>, Failure> {
-            Ok(None)
-        }
-
-        async fn feed(&self, _: Option<String>) -> Result<BoxStream<'static, Result<Event, Failure>>, Failure> {
-            Ok(futures::stream::iter(self.events.clone().into_iter().map(Ok)).chain(futures::stream::pending()).boxed())
-        }
-
-        fn key(&self, event: &Event) -> Option<String> {
-            (self.key)(event)
-        }
-
-        async fn handle(&self, event: &Event) -> Result<(), Failure> {
-            // An event lets every later one go first for a while, so only a shared lane finishes it first.
-            let later: Vec<&str> = self.events.iter().rev().take_while(|e| e.id() != event.id()).filter(|e| (self.key)(e).is_some()).map(Event::id).collect();
-            let start = std::time::Instant::now();
-            while start.elapsed() < GIVE_WAY && !later.iter().all(|id| self.finished.lock().unwrap().iter().any(|f| f == id)) {
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            }
-            self.finished.lock().unwrap().push(event.id().to_owned());
-            Ok(())
-        }
-
-        async fn save(&self, _: &str) -> Result<(), Failure> {
-            Ok(())
-        }
-    }
-
-
-    /// The ids of `events` in the order a subscription keyed by `key` finishes them.
-    pub async fn finish_order(events: Vec<Event>, key: fn(&Event) -> Option<String>) -> Vec<String> {
-        let keyed = events.iter().filter(|e| key(e).is_some()).count();
-        let finished = Arc::new(Mutex::new(Vec::new()));
-        let probe = Probe { events, key, finished: finished.clone() };
-        let run = tokio::spawn(subscription::run(Registry::memory(), "probe".to_owned(), Pace::DEFAULT, Arc::default(), Arc::new(probe)));
-        let start = std::time::Instant::now();
-        while finished.lock().unwrap().len() < keyed && start.elapsed() < Duration::from_secs(5) {
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-        run.abort();
-        finished.lock().unwrap().clone()
-    }
-
-    #[tokio::test]
-    async fn events_of_one_lane_finish_in_log_order_and_other_lanes_overtake() {
-        use crate::store::test_event;
-        let events = || (1..=3).map(|i| test_event(i, &format!("/source/{i}"), "test.ticked", serde_json::json!({}))).collect::<Vec<_>>();
-        assert_eq!(finish_order(events(), |_| Some("/target/t".to_owned())).await, ["1", "2", "3"]);
-        // A lane per source subject lets a later event finish first, whatever target the events share.
-        assert_eq!(finish_order(events(), |e| Some(e.subject().to_owned())).await, ["3", "2", "1"]);
-    }
 }

@@ -205,6 +205,12 @@ conformance of the sibling `../esdm-bench` (`esdm-bench conform --target <t>`, p
 both targets: concurrent writers, search narrowing, read-model indexes, odd inputs. Every target
 must pass both. Exit code 0 on a pass, 1 on a failed check. `L2_ONLY=1` skips C4.
 
+## Roadmap
+
+- [ ] **Event-sourcing and CQRS framework.** The generated app uses no such framework yet: its runtime is plain
+  code over a thin store. A mature Rust framework or package will be adopted once one is found worthy, which
+  means it can meet the family blueprint on both targets. Until then, existing frameworks serve as inspiration.
+
 ## License
 
 [MIT](LICENSE) © 2026 Ralf Süss

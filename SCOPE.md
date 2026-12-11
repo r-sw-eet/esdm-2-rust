@@ -46,15 +46,15 @@ axum 0.8, tokio 1, mongodb 3.
 
 ## 3. Target
 
-| Field       | Value                                                  |
-|-------------|--------------------------------------------------------|
-| Target id   | `rust-eventsourcingdb`                                 |
-| Slug        | `rust` (output lands in `<app>/generated/rust/`)       |
-| Event store | EventSourcingDB 1.2.0, via the `eventsourcingdb` crate |
-| Read models | MongoDB 7 (`rm_*` collections), the `mongodb` crate    |
-| HTTP        | axum 0.8 on tokio                                      |
-| Build       | cargo, both for the generator and the emitted app      |
-| C4 ports    | 1815x                                                  |
+| Field       | Value                                                      |
+|-------------|------------------------------------------------------------|
+| Target id   | `rust-eventsourcingdb`                                     |
+| Slug        | `rust-esdb` (output lands in `<app>/generated/rust-esdb/`) |
+| Event store | EventSourcingDB 1.2.0, via the `eventsourcingdb` crate     |
+| Read models | MongoDB 7 (`rm_*` collections), the `mongodb` crate        |
+| HTTP        | axum 0.8 on tokio                                          |
+| Build       | cargo, both for the generator and the emitted app          |
+| C4 ports    | 1815x                                                      |
 
 One target. A Postgres target is a later option, not part of this scope (section 9).
 
@@ -102,7 +102,7 @@ error body copies the siblings (phase 0 reads it off the opencqrs app and the go
 ## 6. The emitted app (for `examples/todo`)
 
 ```
-generated/rust/
+generated/rust-esdb/
   Cargo.toml  Cargo.lock  Dockerfile  compose.yaml  .dockerignore  .env.example  README.md
   catalog.json  bpmn.xml
   src/

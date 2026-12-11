@@ -12,7 +12,7 @@ cd "$(dirname "$0")/.."
 REPO="$(pwd)"
 BENCH="${ESDM_BENCH:-$REPO/../esdm-bench}"
 EXTENSIONS="${ESDM_EXTENSIONS:-$REPO/../esdm-extensions}"
-TARGETS=(rust rust-postgres)
+TARGETS=(rust-esdb rust-postgres)
 APPS=("$@")
 [ ${#APPS[@]} -gt 0 ] || APPS=(todo directory search library external-systems courses)
 fail=0

@@ -12,7 +12,7 @@ mod suites;
 
 use suites::{Edit, Suite};
 
-const TARGETS: [&str; 2] = ["rust", "rust-postgres"];
+const TARGETS: [&str; 2] = ["rust-esdb", "rust-postgres"];
 const STORES: [&str; 5] = ["ESDM_IT_POSTGRES_URL", "ESDM_IT_ESDB_URL", "ESDM_IT_ESDB_TOKEN", "ESDM_IT_MONGO_URL", "ESDM_IT_MONGO_AUTH_URL"];
 
 fn here(path: &str) -> PathBuf {

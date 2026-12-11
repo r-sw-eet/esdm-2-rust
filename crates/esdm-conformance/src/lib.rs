@@ -1,4 +1,4 @@
-//! The native C4 cross-generator conformance runner for the `rust` target.
+//! The native C4 cross-generator conformance runner for the `rust-esdb` and `rust-postgres` targets.
 //!
 //! It implements the runner contract in `esdm-extensions/conformance/README.md`: boot the app's
 //! compose stack, fire the scenario, normalize the observations and diff them against the golden

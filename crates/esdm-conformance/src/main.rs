@@ -25,7 +25,7 @@ struct Cli {
     /// Leave the stack running after the run.
     #[arg(long)]
     keep: bool,
-    /// The target name the scenario's `targets:` and the registry know (`rust`, `rust-postgres`).
+    /// The target name the scenario's `targets:` and the registry know (`rust-esdb`, `rust-postgres`).
     #[arg(long, default_value = esdm_conformance::TARGET)]
     target: String,
     /// Run even when the scenario's `targets:` does not list the target.

@@ -298,10 +298,10 @@ divergences:
 
     #[test]
     fn identical_observations_pass() {
-        let c = compare(&events(json!(1)), &events(json!(1)), &Registry::default(), "rust");
+        let c = compare(&events(json!(1)), &events(json!(1)), &Registry::default(), "rust-esdb");
         assert!(c.passed());
         assert_eq!(c.records, 2);
-        assert!(c.summary("todo", "rust").starts_with("[OK] todo [rust]: 2 records"));
+        assert!(c.summary("todo", "rust-esdb").starts_with("[OK] todo [rust-esdb]: 2 records"));
     }
 
     #[test]
@@ -312,7 +312,7 @@ divergences:
         assert_eq!(nimbus.registered.len(), 1);
         assert_eq!(nimbus.registered[0].field, "body[0].playhead");
 
-        let rust = compare(&events(Value::Null), &events(json!(1)), &registry, "rust");
+        let rust = compare(&events(Value::Null), &events(json!(1)), &registry, "rust-esdb");
         assert!(!rust.passed());
         assert_eq!(rust.failures[0].golden, "1");
         assert_eq!(rust.failures[0].got, "null");
@@ -321,7 +321,7 @@ divergences:
     #[test]
     fn numbers_compare_by_their_json_text() {
         // The oracle compares canonical JSON, so 1 and 1.0 differ.
-        let c = compare(&events(json!(1.0)), &events(json!(1)), &Registry::default(), "rust");
+        let c = compare(&events(json!(1.0)), &events(json!(1)), &Registry::default(), "rust-esdb");
         assert_eq!(c.failures.len(), 1);
     }
 
@@ -335,7 +335,7 @@ divergences:
             steps: vec![record(Kind::Step, "s", "POST a", 409, json!({"error": "CONFLICT", "extra": true}))],
             checkpoints: vec![],
         };
-        let c = compare(&mine, &golden, &Registry::default(), "rust");
+        let c = compare(&mine, &golden, &Registry::default(), "rust-esdb");
         let fields: Vec<_> = c.failures.iter().map(|d| (d.field.as_str(), d.golden.as_str(), d.got.as_str())).collect();
         assert_eq!(fields, [("body.details.x", "1", ABSENT), ("body.extra", ABSENT, "true")]);
         assert_eq!(c.failing_records(), 1);
@@ -344,8 +344,8 @@ divergences:
     #[test]
     fn empty_list_differs_from_empty_object_and_from_null() {
         let one = |body: Value| Observations { steps: vec![record(Kind::Step, "s", "GET a", 200, body)], checkpoints: vec![] };
-        assert!(!compare(&one(json!({})), &one(json!([])), &Registry::default(), "rust").passed());
-        assert!(!compare(&one(Value::Null), &one(json!([])), &Registry::default(), "rust").passed());
+        assert!(!compare(&one(json!({})), &one(json!([])), &Registry::default(), "rust-esdb").passed());
+        assert!(!compare(&one(Value::Null), &one(json!([])), &Registry::default(), "rust-esdb").passed());
     }
 
     #[test]
@@ -354,14 +354,14 @@ divergences:
         let b = record(Kind::Step, "b", "POST x", 409, json!({"id": 2}));
         let golden = Observations { steps: vec![a.clone(), b.clone()], checkpoints: vec![] };
         let swapped = Observations { steps: vec![b, a], checkpoints: vec![] };
-        assert!(compare(&swapped, &golden, &Registry::default(), "rust").passed());
+        assert!(compare(&swapped, &golden, &Registry::default(), "rust-esdb").passed());
     }
 
     #[test]
     fn a_missing_record_and_an_extra_record_fail() {
         let golden = Observations { steps: vec![record(Kind::Step, "a", "POST x", 200, json!(null))], checkpoints: vec![] };
         let mine = Observations { steps: vec![record(Kind::Step, "b", "POST x", 200, json!(null))], checkpoints: vec![] };
-        let c = compare(&mine, &golden, &Registry::default(), "rust");
+        let c = compare(&mine, &golden, &Registry::default(), "rust-esdb");
         let keys: Vec<_> = c.failures.iter().map(|d| (d.key.as_str(), d.golden.as_str())).collect();
         assert_eq!(keys, [("POST x#a", "present"), ("POST x#b", ABSENT)]);
     }
@@ -370,14 +370,14 @@ divergences:
     fn a_step_does_not_stand_in_for_a_checkpoint_of_the_same_key() {
         let golden = Observations { steps: vec![], checkpoints: vec![record(Kind::Checkpoint, "l", "GET x", 200, json!([]))] };
         let mine = Observations { steps: vec![record(Kind::Step, "l", "GET x", 200, json!([]))], checkpoints: vec![] };
-        assert!(!compare(&mine, &golden, &Registry::default(), "rust").passed());
+        assert!(!compare(&mine, &golden, &Registry::default(), "rust-esdb").passed());
     }
 
     #[test]
     fn render_groups_fields_under_their_record() {
         let golden = Observations { steps: vec![record(Kind::Step, "s", "POST a", 409, json!({"e": "X"}))], checkpoints: vec![] };
         let mine = Observations { steps: vec![record(Kind::Step, "s", "POST a", 200, json!({"e": "Y"}))], checkpoints: vec![] };
-        let text = compare(&mine, &golden, &Registry::default(), "rust").render();
+        let text = compare(&mine, &golden, &Registry::default(), "rust-esdb").render();
         assert_eq!(text.matches("DIVERGENCE  POST a#s").count(), 1);
         assert!(text.contains("      status\n          golden: 409\n          got:    200\n"));
         assert!(text.contains("      body.e\n          golden: \"X\"\n          got:    \"Y\"\n"));
@@ -403,6 +403,6 @@ divergences:
         assert_eq!(golden.steps.len(), 8);
         assert!(golden.steps.iter().any(|r| r.key().contains("rename-malformed")));
         assert!(golden.checkpoints.iter().any(|r| r.key() == "GET tasks/get-task?id=$T1#get-t1"));
-        assert!(compare(&golden, &golden, &Registry::default(), "rust").passed());
+        assert!(compare(&golden, &golden, &Registry::default(), "rust-esdb").passed());
     }
 }

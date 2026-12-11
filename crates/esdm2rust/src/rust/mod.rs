@@ -175,7 +175,7 @@ impl Adapter for RustAdapter {
 
     fn slug(&self) -> &'static str {
         match self.0 {
-            Backend::EventSourcingDb => "rust",
+            Backend::EventSourcingDb => "rust-esdb",
             Backend::Postgres => "rust-postgres",
         }
     }
@@ -242,7 +242,7 @@ impl Adapter for RustAdapter {
             project.add("src/policies.rs", policies::policies_module(model)?);
         }
         project.add("src/main.rs", main_rs(model, &app_name, &source, !policies.is_empty(), &features)?);
-        project.add("modules.json", modules::modules_json(model, &features, &app_name, self.name()));
+        project.add("modules.json", modules::modules_json(model, &features, &app_name, self.slug()));
         Ok(project)
     }
 }
@@ -945,11 +945,10 @@ mod tests {
     }
 
     #[test]
-    fn both_targets_are_listed_and_the_esdb_output_path_stays() {
+    fn both_targets_are_listed_with_their_slugs() {
         let adapters = crate::adapter::registry();
         let listed: Vec<(&str, &str)> = adapters.iter().map(|a| (a.name(), a.slug())).collect();
-        // Renaming the ESDB slug would move every existing generated/rust app.
-        assert_eq!(listed, [("rust-eventsourcingdb", "rust"), ("rust-postgres", "rust-postgres")]);
+        assert_eq!(listed, [("rust-eventsourcingdb", "rust-esdb"), ("rust-postgres", "rust-postgres")]);
     }
 
     #[test]

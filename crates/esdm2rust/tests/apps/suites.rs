@@ -64,7 +64,7 @@ impl Suite {
 }
 
 pub fn all() -> Vec<Suite> {
-    let mut expressions = Suite::new("expressions", "library", &["vectors_feel"]).on(&["rust"]);
+    let mut expressions = Suite::new("expressions", "library", &["vectors_feel"]).on(&["rust-esdb"]);
     expressions.extra = feel_cases;
     let mut library = Suite::new("library", "library", &["vectors", "vectors_state", "constants", "runner", "stage", "reactions", "vectors_boundary", "process_steps", "process_repair", "process_sends", "schedule", "vectors_process", "process_faults", "process_feed", "store_moments", "boot", "postgres_lines", "failures", "worker", "esdb_store", "feeds", "postgres_chain", "postgres_schema", "postgres_store"]);
     library.bin = true;
@@ -86,7 +86,7 @@ pub fn all() -> Vec<Suite> {
     let product = &vectors("list-product")["data"]["models"]["directory"];
     let mut lists = Suite::new("lists", product["example"].as_str().expect("an example"), &["lists"]);
     lists.edits = edits(&product["edits"]);
-    let mut email_change = Suite::new("email-change", "0007-dynamic-consistency-boundary", &["vectors_boundary", "vectors_boundary_log"]).on(&["rust"]);
+    let mut email_change = Suite::new("email-change", "0007-dynamic-consistency-boundary", &["vectors_boundary", "vectors_boundary_log"]).on(&["rust-esdb"]);
     email_change.edits = edits(&vectors("boundary-log")["data"]["models"]["email-change"]["edits"]);
     let users = "model/users.esdm.yaml";
     let mut anchors = Suite::new("anchors", "0007-dynamic-consistency-boundary", &["anchors"]);
@@ -150,7 +150,7 @@ pub fn all() -> Vec<Suite> {
     let mut suites = vec![console, outbound_edited, courses, courses_delete, courses_null, courses_more, two_targets, taken_subject, library, search, lists, email_change, anchors, mapped("no-mapping", ""), same_names, optional_fields, omitted_fields, only_a_policy, open_ends, expressions, outbound, unwired, inbound_mutate, optional_id, guarded_create];
     for (name, model) in vectors("state-machine")["data"]["models"].as_object().expect("models") {
         if name != "library" {
-            let mut suite = Suite::new(name, model["example"].as_str().expect("an example"), &["vectors_state"]).on(&["rust"]);
+            let mut suite = Suite::new(name, model["example"].as_str().expect("an example"), &["vectors_state"]).on(&["rust-esdb"]);
             suite.folder = model["folder"].as_str().expect("a folder").to_owned();
             suite.edits = edits(&model["edits"]);
             suite.extra = state_cases;

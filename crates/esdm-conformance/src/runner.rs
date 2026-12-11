@@ -25,7 +25,7 @@ pub enum AppSource<'a> {
     Prebuilt(PathBuf),
 }
 
-pub const TARGET: &str = "rust";
+pub const TARGET: &str = "rust-esdb";
 pub const BASE_PORT: u16 = 18150;
 
 #[derive(Debug, Clone)]

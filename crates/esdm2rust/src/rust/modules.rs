@@ -32,7 +32,7 @@ fn bare(name: &str) -> String {
 }
 
 /// The family blueprint version this generator implements (esdm-extensions blueprint/BLUEPRINT.md).
-pub const BLUEPRINT: &str = "0.3.0";
+pub const BLUEPRINT: &str = "0.3.1";
 
 pub fn modules_json(model: &Model, features: &Features, app: &str, target: &str) -> String {
     let file = |p: &str| vec![p.to_owned()];

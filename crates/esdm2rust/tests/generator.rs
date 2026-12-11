@@ -15,7 +15,7 @@ mod models;
 
 use models::{Places, aggregate, command, event, model_of, string};
 
-const TARGETS: [(&str, &str); 2] = [("rust-eventsourcingdb", "rust"), ("rust-postgres", "rust-postgres")];
+const TARGETS: [(&str, &str); 2] = [("rust-eventsourcingdb", "rust-esdb"), ("rust-postgres", "rust-postgres")];
 const APPS: [&str; 12] = ["commerce", "courses", "directory", "external-systems", "factory", "library", "manufacturing", "orders", "search", "todo", "trials", "users"];
 
 fn root() -> PathBuf {
@@ -127,7 +127,7 @@ fn app_starts_after_healthy_stores() {
 fn store_data_is_on_named_volumes() {
     for target in TARGETS {
         let file = compose(target);
-        let esdb = target.1 == "rust";
+        let esdb = target.1 == "rust-esdb";
         for (store, data) in [("eventstore", if esdb { "/var/lib/esdb" } else { "/var/lib/postgresql/data" }), ("readstore", "/data/db")] {
             let volumes: Vec<&str> = texts(&file["services"][store]["volumes"]).into_iter().filter_map(|v| v.strip_suffix(data)?.strip_suffix(':')).collect();
             assert_eq!(volumes.len(), 1, "{store}");
@@ -342,6 +342,29 @@ fn targets_json_has_three_keys() {
         assert_eq!(target.keys().collect::<Vec<_>>(), ["description", "name", "slug"]);
         assert!(target.values().all(|v| !v.trim().is_empty()), "{target:?}");
         example("todo", (&target["name"], &target["slug"]), &Folder::new());
+    }
+}
+
+// blueprint-test: R7-19.slug-names-the-store
+#[test]
+fn slug_names_the_store() {
+    let ran = esdmgen(&["targets", "--json"]);
+    let targets: Vec<BTreeMap<String, String>> = serde_json::from_str(&ran.stdout).expect("a list of texts");
+    let slugs: std::collections::BTreeSet<_> = targets.iter().map(|t| t["slug"].as_str()).collect();
+    assert_eq!(slugs.len(), targets.len(), "{targets:?}");
+    for target in &targets {
+        let slug = target["slug"].as_str();
+        let folder = Folder::new();
+        let dir = example("todo", (slug, slug), &folder);
+        let written: Vec<_> = std::fs::read_dir(dir.parent().expect("the out folder")).expect("the out folder").map(|e| e.expect("an entry").file_name()).collect();
+        assert_eq!(written, [slug], "{slug}");
+        let modules: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("modules.json")).expect("modules.json")).expect("JSON");
+        let store = match modules["eventStore"].as_str() {
+            Some("eventsourcingdb") => "esdb",
+            Some("postgresql") => "postgres",
+            other => panic!("{slug}: no short name for the store {other:?}"),
+        };
+        assert_eq!(slug, format!("rust-{store}"), "{}", target["name"]);
     }
 }
 

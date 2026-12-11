@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs every test of the workspace against real stores it starts itself: the core tier, with --full both tiers.
-# Other arguments go to the app tests only: part of a test name, --target rust|rust-postgres, --suite <name>, --list.
+# Other arguments go to the app tests only: part of a test name, --target rust-esdb|rust-postgres, --suite <name>, --list.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

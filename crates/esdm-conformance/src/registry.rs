@@ -181,7 +181,7 @@ divergences:
         let registry = Registry::parse(REGISTRY).unwrap();
         assert!(registry.find("GET _dev/events#events", "body[0].playhead", "nimbus").is_some());
         // The Rust target computes a real playhead and is deliberately not listed.
-        assert!(registry.find("GET _dev/events#events", "body[0].playhead", "rust").is_none());
+        assert!(registry.find("GET _dev/events#events", "body[0].playhead", "rust-esdb").is_none());
         // `nimbus-postgres` must not match `nimbus` by prefix.
         assert!(registry.find("GET _dev/events#events", "body[0].playhead", "nimbus-postgres").is_none());
         assert!(registry.find("GET _dev/events#events", "body[0].payload.id", "nimbus").is_none());
@@ -190,9 +190,9 @@ divergences:
     #[test]
     fn unscoped_entries_apply_to_every_target() {
         let registry = Registry::parse(REGISTRY).unwrap();
-        let hit = registry.find("POST orders/ship-order#ship-placed", "body.message", "rust").unwrap();
+        let hit = registry.find("POST orders/ship-order#ship-placed", "body.message", "rust-esdb").unwrap();
         assert_eq!(hit.reason, "everyone");
-        assert!(registry.find("POST orders/ship-order#ship-placed", "status", "rust").is_none());
+        assert!(registry.find("POST orders/ship-order#ship-placed", "status", "rust-esdb").is_none());
     }
 
     #[test]
@@ -204,6 +204,6 @@ divergences:
         let registry = Registry::load(&path).unwrap();
         assert!(!registry.entries.is_empty());
         assert!(registry.find("GET _dev/events#events", "body[0].playhead", "rust-postgres").is_none());
-        assert!(registry.find("GET _dev/events#events", "body[0].playhead", "rust").is_some());
+        assert!(registry.find("GET _dev/events#events", "body[0].playhead", "rust-esdb").is_some());
     }
 }

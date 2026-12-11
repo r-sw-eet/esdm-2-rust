@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# C4 conformance: the rust target against the golden answers in ../esdm-extensions/conformance.
+# C4 conformance: a Rust target (rust-esdb by default, --target rust-postgres) against the golden answers in ../esdm-extensions/conformance.
 # Boots the app's compose stack with only the api service published, on host port 1815x
 # (rust's slice of the family's port budget; app N of a run gets 18150 + N).
 #

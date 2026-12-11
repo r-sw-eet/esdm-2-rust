@@ -24,13 +24,13 @@ event-sourced applications. The proposals and shared contracts live in
 | [esdm-2-rust](https://github.com/r-sw-eet/esdm-2-rust)         | Rust              | axum                                       |
 | [esdm-extensions](https://github.com/r-sw-eet/esdm-extensions) | -                 | ESDM family proposals and shared contracts |
 
-Version: v0.3.0
+Version: v0.3.1
 
 ## Targets
 
 | Target                 | Slug (output dir)          | Event store                                                          |
 |------------------------|----------------------------|----------------------------------------------------------------------|
-| `rust-eventsourcingdb` | `generated/rust/`          | EventSourcingDB 1.3.0+, through the official `eventsourcingdb` crate |
+| `rust-eventsourcingdb` | `generated/rust-esdb/`     | EventSourcingDB 1.3.0+, through the official `eventsourcingdb` crate |
 | `rust-postgres`        | `generated/rust-postgres/` | PostgreSQL 16, one `eventstore` table, through `sqlx` (no macros)    |
 
 Both targets share one emitter. Only the event store module, its feed and the consistency
@@ -127,9 +127,9 @@ A feature adds only its own runtime module and crates, so a plain model stays sm
 ```sh
 cargo build                                        # builds the generator (bin: esdmgen)
 scripts/fetch-esdm.sh                              # the esdm linter, pinned, into tools/esdm
-./target/debug/esdmgen generate examples/todo      # writes examples/todo/generated/rust/
+./target/debug/esdmgen generate examples/todo      # writes examples/todo/generated/rust-esdb/
 ./target/debug/esdmgen generate examples/todo -t rust-postgres   # writes .../generated/rust-postgres/
-cd examples/todo/generated/rust
+cd examples/todo/generated/rust-esdb
 cargo test                                         # the model's scenarios
 docker compose up --build                          # api on :8080, worker beside it
 ```
@@ -187,7 +187,7 @@ family's test catalog that it covers.
 ## Conformance
 
 ```sh
-scripts/conformance.sh --app-dir examples/<app>/generated/rust <app>
+scripts/conformance.sh --app-dir examples/<app>/generated/rust-esdb <app>
 scripts/conformance.sh --target rust-postgres --force --app-dir examples/<app>/generated/rust-postgres <app>
 ```
 
@@ -195,7 +195,7 @@ scripts/conformance.sh --target rust-postgres --force --app-dir examples/<app>/g
 
 The runner boots the app with Docker Compose, replays the scenario from
 `esdm-extensions/conformance/scenarios/` and compares the answers with the golden files. Ports are
-1815x. Passing on both `rust` and `rust-postgres`: library, todo, orders, manufacturing, directory,
+1815x. Passing on both `rust-esdb` and `rust-postgres`: library, todo, orders, manufacturing, directory,
 search, users, trials and external-systems. The one registered divergence is the `playhead` of `/_dev/events`, which
 EventSourcingDB does not have.
 

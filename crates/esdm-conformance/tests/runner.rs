@@ -175,7 +175,7 @@ fn missing_golden_file_fails() {
     let conformance = dir.join("esdm-extensions/conformance");
     std::fs::create_dir_all(conformance.join("scenarios")).expect("a folder");
     std::fs::create_dir_all(dir.join("app")).expect("a folder");
-    std::fs::write(conformance.join("scenarios/some.yaml"), "app: some\nmodel: none\ntargets: [rust]\nsteps: []\ncheckpoints: []\n").expect("a scenario");
+    std::fs::write(conformance.join("scenarios/some.yaml"), "app: some\nmodel: none\ntargets: [rust-esdb]\nsteps: []\ncheckpoints: []\n").expect("a scenario");
     std::fs::write(conformance.join("registry.yaml"), "divergences: []\n").expect("a registry");
     let run = std::process::Command::new(env!("CARGO_BIN_EXE_esdm-conformance"))
         .args(["some", "--app-dir"])

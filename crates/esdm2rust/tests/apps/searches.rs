@@ -487,7 +487,7 @@ async fn deep_near_page_answers() {
         rows.insert_many(batch).await.expect("rows");
     }
     for (page, first) in [(1, 0), (4000, 199_950)] {
-        let answer = asked(&app, "find-companies", &format!("near=51,7&sort=distance&pageSize=50&page={page}")).await;
+        let answer = asked(&app, "find-companies", &format!("near=51,-13&sort=distance&pageSize=50&page={page}")).await;
         assert_eq!(answer["value"]["total"], COUNT, "{answer}");
         let ids: Vec<usize> = answer["value"]["ids"].as_array().expect("ids").iter().map(|id| id.as_str().expect("an id")[41..].parse().expect("a number")).collect();
         assert_eq!(ids, (first..first + 50).collect::<Vec<_>>());

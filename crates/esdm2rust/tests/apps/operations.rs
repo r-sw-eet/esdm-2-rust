@@ -27,7 +27,7 @@ async fn large_rows(count: usize) {
         rows.update_one(doc! { "_id": format!("c{n:03}") }, doc! { "$set": { "description": "x".repeat(size) } }).await.expect("a large row");
     }
     let ids = |range: std::ops::Range<usize>| range.map(|n| format!("c{n:03}")).collect::<Vec<_>>();
-    for (query, want) in [("pageSize=50", ids(0..count)), ("pageSize=50&near=51,7&sort=distance", ids(0..count)), ("pageSize=2&page=2", ids(2..4))] {
+    for (query, want) in [("pageSize=50", ids(0..count)), ("pageSize=50&near=51,-13&sort=distance", ids(0..count)), ("pageSize=2&page=2", ids(2..4))] {
         let answer = app.get(&format!("/listing/find-companies?{query}")).await;
         assert_eq!(answer.status, 200, "{query}: {}", &answer.text[..answer.text.len().min(300)]);
         let body = answer.json();

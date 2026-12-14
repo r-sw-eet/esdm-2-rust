@@ -13,7 +13,7 @@ struct Cli {
     /// Run against an already generated app (a directory holding compose.yaml), skipping generation.
     #[arg(long, value_name = "DIR")]
     app_dir: Option<PathBuf>,
-    /// The esdm-extensions checkout [default: $ESDM_EXTENSIONS or the sibling checkout].
+    /// The esdm-extensions folder [default: $ESDM_EXTENSIONS or the pinned copy].
     #[arg(long, value_name = "DIR")]
     extensions: Option<PathBuf>,
     /// Where run directories go [default: target/c4 in this workspace].

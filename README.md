@@ -176,13 +176,16 @@ scripts/test.sh --full                             # both tiers
 scripts/test.sh --target rust-postgres v_hash_chain   # app tests by name, on one target
 scripts/test.sh --suite search                     # the tests of one app
 scripts/test.sh --list
-scripts/family.sh check                            # the shared vectors and models are the ones of ../esdm-extensions
+scripts/family.sh check                            # the shared vectors and models are the ones of the pinned spec
 ```
 
 `crates/esdm2rust/tests/apps.rs` generates one app per suite, adds the test modules of `tests/apps/` to it, builds it
 into `target/apps` and runs each test in a process of its own. The stores come from `scripts/stores.sh`, and nothing
 skips: without them the tests fail. A line `blueprint-test: <id>` above a test names the entry of the
 family's test catalog that it covers.
+
+The tests and the conformance scripts read the spec repo from `ESDM_EXTENSIONS`; unset, from a copy of
+`../esdm-extensions` at tag v0.3.1 that `scripts/spec-pin.sh` makes in `../esdm-extensions-pin/v0.3.1/` (`scripts/test.sh` runs it; before a plain `cargo test`, run it once).
 
 ## Conformance
 

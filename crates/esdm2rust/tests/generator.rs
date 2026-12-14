@@ -22,8 +22,11 @@ fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+/// The spec folder: `$ESDM_EXTENSIONS`, else the copy pinned by `scripts/spec-pin.sh`.
 fn family() -> PathBuf {
-    std::env::var_os("ESDM_EXTENSIONS").map_or_else(|| root().join("../esdm-extensions"), PathBuf::from)
+    let dir = std::env::var_os("ESDM_EXTENSIONS").map_or_else(|| root().join("../esdm-extensions-pin/v0.3.1/esdm-extensions"), PathBuf::from);
+    assert!(dir.is_dir(), "no spec folder at {}: run scripts/spec-pin.sh", dir.display());
+    dir
 }
 
 struct Folder(PathBuf);

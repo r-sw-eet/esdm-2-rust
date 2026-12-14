@@ -24,12 +24,9 @@ pub fn workspace_root() -> PathBuf {
     manifest.ancestors().nth(2).unwrap_or(manifest).to_path_buf()
 }
 
-/// `$ESDM_EXTENSIONS`, else the `esdm-extensions` checkout next to this workspace.
+/// `$ESDM_EXTENSIONS`, else the copy of the spec repo pinned by `scripts/spec-pin.sh`.
 pub fn default_extensions_dir() -> PathBuf {
-    std::env::var_os("ESDM_EXTENSIONS").map_or_else(
-        || workspace_root().parent().map(|p| p.join("esdm-extensions")).unwrap_or_default(),
-        PathBuf::from,
-    )
+    std::env::var_os("ESDM_EXTENSIONS").map_or_else(|| workspace_root().join("../esdm-extensions-pin/v0.3.1/esdm-extensions"), PathBuf::from)
 }
 
 /// Run directories go under `target/c4` of this workspace.

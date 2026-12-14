@@ -7,13 +7,20 @@ fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+/// The spec folder: `$ESDM_EXTENSIONS`, else the copy pinned by `scripts/spec-pin.sh`.
+fn spec() -> PathBuf {
+    let dir = std::env::var_os("ESDM_EXTENSIONS").map_or_else(|| repo().join("../esdm-extensions-pin/v0.3.1/esdm-extensions"), PathBuf::from);
+    assert!(dir.is_dir(), "no spec folder at {}: run scripts/spec-pin.sh", dir.display());
+    dir
+}
+
 fn example(name: &str) -> Model {
     load_model(&repo().join("examples").join(name).join("model"))
         .unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
 fn extension(dir: &str) -> Model {
-    let path = repo().join("../esdm-extensions/examples").join(dir);
+    let path = spec().join("examples").join(dir);
     load_model(&path).unwrap_or_else(|e| panic!("{dir}: {e}"))
 }
 
@@ -45,7 +52,7 @@ fn model_dirs(root: &Path) -> Vec<PathBuf> {
 #[test]
 fn every_example_and_extension_model_loads() {
     let mut dirs = model_dirs(&repo().join("examples"));
-    dirs.extend(model_dirs(&repo().join("../esdm-extensions/examples")));
+    dirs.extend(model_dirs(&spec().join("examples")));
     assert!(dirs.len() >= 15, "found only {} model dirs", dirs.len());
 
     for dir in &dirs {
@@ -320,7 +327,7 @@ fn dump_models_for_differential_check() {
         return;
     };
     let mut dirs = model_dirs(&repo().join("examples"));
-    dirs.extend(model_dirs(&repo().join("../esdm-extensions/examples")));
+    dirs.extend(model_dirs(&spec().join("examples")));
     for dir in dirs {
         let canonical = dir.canonicalize().unwrap();
         let text = canonical.to_string_lossy();

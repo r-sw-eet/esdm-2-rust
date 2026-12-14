@@ -8,5 +8,6 @@
 #   scripts/conformance.sh --record --app-dir <generated app> users  # observe only, no compare
 set -euo pipefail
 cd "$(dirname "$0")/.."
+export ESDM_EXTENSIONS="$(scripts/spec-pin.sh)"
 
 exec cargo run --quiet --release -p esdm-conformance -- "$@"

@@ -11,7 +11,8 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 REPO="$(pwd)"
 BENCH="${ESDM_BENCH:-$REPO/../esdm-bench}"
-EXTENSIONS="${ESDM_EXTENSIONS:-$REPO/../esdm-extensions}"
+export ESDM_EXTENSIONS="$(scripts/spec-pin.sh)"
+EXTENSIONS="$ESDM_EXTENSIONS"
 TARGETS=(rust-esdb rust-postgres)
 APPS=("$@")
 [ ${#APPS[@]} -gt 0 ] || APPS=(todo directory search library external-systems courses)

@@ -3,7 +3,7 @@
 # `check` compares instead. Usage: scripts/family.sh sync|check [path of esdm-extensions]
 set -euo pipefail
 cd "$(dirname "$0")/.."
-from="${2:-${ESDM_EXTENSIONS:-../esdm-extensions}}"
+from="${2:-$(scripts/spec-pin.sh)}"
 to=crates/esdm2rust/tests/family
 
 case "${1:-}" in
